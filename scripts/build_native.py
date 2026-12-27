@@ -55,6 +55,7 @@ def main():
             "--distpath", str(target), "--workpath", str(Path(build) / "work"),
             "--specpath", build, "--add-data", f"{ROOT / 'shoal' / 'docking.cl'}:shoal",
             "--add-data", f"{ROOT / 'shoal' / 'cuda_vectors.cuh'}:shoal",
+            "--add-data", f"{ROOT / 'shoal' / 'survivors.cuh'}:shoal",
             "--collect-all", "pyopencl", "--exclude-module", "cuda",
         ]
         # Windows OpenCL wheels use a sibling directory for their DLLs. Preserve
@@ -70,6 +71,10 @@ def main():
         run([*options, str(entry)])
 
     bundle = target / "shoal"
+    # The help and version commands do not load the runtime-compiled GPU sources.
+    for kernel in ("docking.cl", "cuda_vectors.cuh", "survivors.cuh"):
+        if (bundle / "_internal" / "shoal" / kernel).read_bytes() != (ROOT / "shoal" / kernel).read_bytes():
+            raise RuntimeError(f"Incorrect GPU kernel in native bundle: {kernel}")
     executable = "shoal.exe" if system == "windows" else "shoal"
     for name in ("README.md", "LICENSE"):
         shutil.copyfile(ROOT / name, bundle / name)

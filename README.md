@@ -10,7 +10,7 @@ Shoal docks prepared small molecules into protein binding sites on a GPU. It sup
 
 ## Install
 
-Download a precompiled bundle from the [latest release](https://github.com/QuantumAI4Bio/Shoal/releases/latest). Version 0.1.3 fixes flexible-pose coordinate export when the ligand and flexible receptor residues have more than 32 torsions combined. It also includes batch autotuning and optional CUDA support on Windows and Linux x86-64.
+Download a precompiled bundle from the [latest release](https://github.com/QuantumAI4Bio/Shoal/releases/latest). Windows and Linux x86-64 bundles support optional CUDA setup. The CUDA batching improvements described below require version 0.1.4 or a build from this source.
 
 | Platform | Release archive |
 | --- | --- |
@@ -149,6 +149,26 @@ screening command. Pass the same flags to [the autotuner](#tune-gpu-batch-settin
 to select worker and batch settings for CUDA. CUDA compiles and caches
 its kernels on first use. Backend selection can change the poses and scores
 found at the same seed.
+
+### CUDA library screening in 0.1.4
+
+For a throughput-oriented first pass, try the library command with
+`--backend cuda --warp-reduce --starts 512 --steps 60 --workers 7 --batch 16`.
+Check that this search budget fits your target and use `shoal autotune`
+to choose the worker count and batch cap for your GPU. The CLI still defaults
+to 2,048 starts and 60 steps.
+
+For rigid receptors with Vina scoring, CUDA now groups ligands by kernel size
+and prepares the next group while the current group docks. Use `--no-sort-batches`
+to keep input order during processing. Grouping across batches is disabled
+with `--auto-stage`. The score report always follows input order.
+
+For eligible fixed searches with up to 2,048 poses per ligand, CUDA ranks
+and filters parents on the device. Distance checks stop once two poses
+are already too far apart to be duplicates. Borderline comparisons use
+the original host-assisted path. Larger final launches let a batch of
+16 ligands refine up to 48 finalists each in one launch at the default
+finalist count. The search budget and scoring function stay the same.
 
 ## Choose a scoring function
 

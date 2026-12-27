@@ -277,6 +277,7 @@ def _cuda_source(source, warps):
     if warps > 1:
         source = _pack_pose_warps(source, warps)
     header = Path(__file__).with_name("cuda_vectors.cuh").read_text(encoding="utf-8")
+    source += "\n" + Path(__file__).with_name("survivors.cuh").read_text(encoding="utf-8")
     return header + "\n" + source
 
 

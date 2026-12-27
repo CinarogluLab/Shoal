@@ -321,17 +321,44 @@ def _dock_jobs(session, args, jobs, search, candidate_modes, gnina, report_path)
         _log(f"{session.device.name}  |  setup {setup * 1000:.1f} ms")
     failures = 0
     outcomes = {} if report_path is not None else None
-    # Parse on the docking thread to avoid GIL contention with a Python reader.
-    prepared = []
-    for ligand, path in jobs:
-        try:
-            prepared.append((session.prepare_ligand(ligand), ligand, path))
-        except (OSError, ValueError) as exc:
-            failures += 1
-            if outcomes is not None:
-                outcomes[path] = ("", "input_error", str(exc), "")
-            _log(f"{ligand}: {exc}", error=True)
+    grouped = (args.backend == "cuda"
+               and not args.auto_stage and session.sort_batches and args.batch > 1
+               and not session._flex and session.scoring == "vina" and len(jobs) > args.batch)
 
+    def prepare(chunk):
+        """Parse a bounded window and group by the actual compiled kernel shape."""
+        nonlocal failures
+        window = []
+        for ligand, path in chunk:
+            try:
+                window.append((session.prepare_ligand(ligand), ligand, path))
+            except (OSError, ValueError) as exc:
+                failures += 1
+                if outcomes is not None:
+                    outcomes[path] = ("", "input_error", str(exc), "")
+                _log(f"{ligand}: {exc}", error=True)
+        if grouped:
+            window.sort(key=lambda item: session._shape_for(len(item[0].coords), len(item[0].axes)))
+        return window
+
+    def batches():
+        """Overlap parsing of one upcoming window with CUDA docking of the current one."""
+        if not grouped:
+            for i in range(0, len(prepared), args.batch):
+                yield prepared[i:i+args.batch]
+            return
+        from concurrent.futures import ThreadPoolExecutor
+        size = args.batch * 16
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(prepare, jobs[:size])
+            for end in range(size, len(jobs)+size, size):
+                window = future.result()
+                if end < len(jobs):
+                    future = pool.submit(prepare, jobs[end:end+size])
+                for i in range(0, len(window), args.batch):
+                    yield window[i:i+args.batch]
+
+    prepared = [] if grouped else prepare(jobs)
     if args.auto_stage:
         search = session.resolve_search(search, [item[0] for item in prepared], args.batch)
         mode = "staged" if search.staged else "fixed"
@@ -339,7 +366,7 @@ def _dock_jobs(session, args, jobs, search, candidate_modes, gnina, report_path)
 
     # Writing a batch's PDBQT is disk-bound and releases the GIL, so a single
     # consumer thread overlaps it with the next batch's GPU work. One consumer
-    # on a FIFO keeps the output order identical to writing inline.
+    # on a FIFO keeps the write queue bounded. The summary follows the input index.
     write_failures = []
     pending = queue.Queue(maxsize=4 * args.batch)
     writer = threading.Thread(target=_drain, args=(pending, write_failures),
@@ -347,10 +374,8 @@ def _dock_jobs(session, args, jobs, search, candidate_modes, gnina, report_path)
     writer.start()
 
     # One batched launch covers several ligands against the shared maps.
-    step = 1 if len(prepared) == 1 else args.batch
     try:
-        for first in range(0, len(prepared), step):
-            group = prepared[first:first + step]
+        for group in batches():
             try:
                 if len(group) == 1:
                     results = [session.dock(group[0][0], seed=args.seed,

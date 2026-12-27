@@ -535,6 +535,9 @@ kernel void pose_conflicts(
         int i = heavy[k];
         float3 d = coords[a + i].xyz - coords[b + i].xyz;
         distance2 += dot(d, d);
+#ifdef SHOAL_FAST_PAIR
+        if (distance2 > squared_cutoff + tolerance) break;
+#endif
     }
     conflicts[output] = distance2 < squared_cutoff - tolerance ? 1
         : (!isfinite(distance2) || distance2 <= squared_cutoff + tolerance ? 2 : 0);
@@ -622,6 +625,9 @@ kernel void compare_poses(
             int i = heavy[k];
             float3 d = coords[a + i].xyz - coords[b + i].xyz;
             sum += dot(d, d);
+#ifdef SHOAL_FAST_PAIR
+            if (sum > cutoff + tolerance) break;
+#endif
         }
         flag = sum < cutoff - tolerance ? 1u
              : (!isfinite(sum) || sum <= cutoff + tolerance ? 2u : 0u);

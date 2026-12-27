@@ -5,6 +5,13 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+  pull_request:
+    paths:
+      - 'shoal/**'
+      - 'tests/**'
+      - 'scripts/build_native.py'
+      - 'pyproject.toml'
+      - '.github/workflows/native-release.yml'
 
 permissions:
   contents: read
@@ -13,7 +20,7 @@ jobs:
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -23,7 +30,7 @@ jobs:
           - target: linux-x86_64
             runner: ubuntu-22.04
           - target: macos-arm64
-            runner: macos-15
+            runner: macos-26
           - target: macos-x86_64
             runner: macos-15-intel
     steps:
@@ -51,7 +58,10 @@ jobs:
       - name: Build and test on macOS
         if: runner.os == 'macOS'
         shell: bash -el {0}
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
         run: |
+          test "macos-$(uname -m)" = "${{ matrix.target }}"
           conda install -y -c conda-forge 'pyopencl>=2024.3' ocl_icd_wrapper_apple pyinstaller pytest pip
           python -m pip install --no-deps .
           python -m pytest -q
@@ -71,7 +81,7 @@ jobs:
           compression-level: 0
 
   publish:
-    # Manual builds keep artifacts on the run. Tagged builds create the release.
+    # Pull requests and manual builds only produce artifacts. Publish version tags.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-22.04
