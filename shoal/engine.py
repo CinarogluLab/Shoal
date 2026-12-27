@@ -466,6 +466,14 @@ class DockingSession:
         self.queue = self._api.CommandQueue(self.context, properties=self._queue_properties)
         self._source = Path(__file__).with_name("docking.cl").read_text(encoding="utf-8")
         self._build_options = ["-cl-std=CL1.2"]
+        self._resident = backend == "cuda"
+        # Rigid Vina CUDA batches can refine all finalists together, e.g.
+        # 16 ligands × 48 finalists. Other backends and scorers retain their limit.
+        self._final_launch_limit = (
+            _POSES_PER_LAUNCH if backend == "cuda" and scoring == "vina" and flex is None else 256
+        )
+        if self._resident:
+            self._build_options.append("-DSHOAL_FAST_PAIR")
         if scoring != "vina":
             self._build_options.append(f"-DSHOAL_{scoring.upper()}")
         if flex is not None:
@@ -749,7 +757,8 @@ class DockingSession:
             self._coordinates(candidates)
         return candidates
 
-    def _relax_many(self, initials, ligands, buffers, iterations, rate, exact=False, *, coordinates=True):
+    def _relax_many(self, initials, ligands, buffers, iterations, rate, exact=False, *,
+                    coordinates=True, resident=False):
         """Relax poses from several ligands in one two-dimensional launch.
 
         The grid's first dimension indexes poses and the second indexes jobs, so
@@ -783,8 +792,8 @@ class DockingSession:
                      if coordinates else None)
         metadata = self._read_buffer(np.asarray(jobs, dtype=np.int32))
 
-        # Keep the per-launch workgroup cap of the single-ligand path across the batch.
-        limit = (256 if exact else _POSES_PER_LAUNCH) // len(jobs)
+        # A launch covers every ligand, so apportion its pose budget across jobs.
+        limit = (self._final_launch_limit if exact else _POSES_PER_LAUNCH) // len(jobs)
         if limit < 1:
             raise ValueError("Too many ligands for one batched launch")
         # One launch covers the whole batch, so it needs the batch's largest shape.
@@ -802,6 +811,8 @@ class DockingSession:
                 self._origin, np.float32(1 / self.spacing), self._dims, self._tiles,
                 np.int32(iterations), np.float32(rate), np.int32(exact), np.int32(offset), metadata
             ))
+        if resident:
+            return jobs, metadata, state_buffer, score_buffer, positions, launches
         self._download(states, state_buffer)
         self._download(scores, score_buffer)
         for event in launches:
@@ -827,6 +838,84 @@ class DockingSession:
             return self._relax(survivors, ligand, buffers, search.steps - short_steps, rate * 0.65)
         return self._relax(initial, ligand, buffers, search.steps, rate)
 
+    def _resident_parents(self, device, heavy, target, rmsd):
+        """Rank, filter and gather one packet of selected poses for a batch.
+
+        Use the device path for rigid Vina batches with up to 2,048 candidates.
+        Uncertain comparisons take the original CPU-assisted path per ligand.
+        """
+        jobs, metadata, states, scores, positions, launches = device
+        n = len(jobs)
+        stride = 2 + target + target * (7 + max(job[1] for job in jobs))
+        layout = np.zeros((n, 131), dtype=np.int32)
+        for i, mask in enumerate(heavy):
+            ids = np.flatnonzero(mask)
+            layout[i, 0] = len(ids)
+            cutoff = np.float32(rmsd * rmsd * len(ids))
+            layout[i, 1:3].view(np.float32)[:] = cutoff, np.float32(1e-4 * cutoff)
+            layout[i, 3:3 + len(ids)] = ids
+        atoms = self._read_buffer(layout)
+        result = np.empty((n, stride), dtype=np.int32)
+        def scratch(size):
+            """Allocate a stream-ordered CUDA scratch buffer."""
+            return self._api.Buffer(self.context, cl.mem_flags.READ_WRITE, size=size)
+        packet = scratch(result.nbytes)
+        order = scratch(n * 2048 * 4)
+        masks = scratch(n * (384 + target) * 12 * 8)
+        stride32, target32 = np.int32(stride), np.int32(target)
+        events = [self.program.rank_resident(self.queue, (n * 256,), (256,),
+                  scores, metadata, order, packet, stride32)]
+        # Start small, then scan the remaining candidates in 12-word windows.
+        # Completed ligands skip the work inside both kernels.
+        population = max(job[2] for job in jobs)
+        for start in (0, *range(128, population, 384)):
+            window = 128 if start == 0 else 384
+            limit = population - start
+            width = min(window, (limit + 31) // 32 * 32)
+            height = (width + target + 3) // 4 * 4
+            args = stride32, target32, np.int32(start), np.int32(width)
+            events.append(self.program.pair_resident(
+                self.queue, (width, height, n), (32, 4, 1), positions,
+                metadata, order, atoms, packet, masks, *args))
+            events.append(self.program.pick_resident(
+                self.queue, (n,), (1,), metadata, order, packet, masks, *args))
+        events.append(self.program.gather_resident(
+            self.queue, (128*n,), (128,), states, metadata, packet, stride32, target32))
+        self._download(result, packet)
+        for evt in launches:
+            self._record_event("gpu_search", evt)
+        for evt in events:
+            self._record_event("gpu_cluster", evt)
+        if np.any(result[:, 1] == 2):
+            raise RuntimeError("GPU search produced a non-finite score")
+        parents = []
+        for job, row, mask in zip(jobs, result, heavy, strict=True):
+            natoms, torsions, count, state, pose, coord = job[:6]
+            width = 7 + torsions
+            if row[1]:
+                # Only borderline cases need the original scores and predicates.
+                host = np.empty((count, width), dtype=np.float32)
+                energy = np.empty((count, 2), dtype=np.float32)
+                self._download(host, states.get_sub_region(state*4, host.nbytes))
+                self._download(energy, scores.get_sub_region(pose*8, energy.nbytes))
+                coords = positions.get_sub_region(coord*16, count*natoms*16)
+                candidates = _Candidates(host, energy, coords, natoms)
+                keep = self._select_on_gpu(candidates, energy.sum(axis=1), mask, target, rmsd)
+                parents.append(host[keep])
+            else:
+                if not 1 <= row[0] <= min(count, target):
+                    raise RuntimeError("Invalid CUDA selection count")
+                data = row[2+target:2+target+width*row[0]].view(np.float32)
+                parents.append(data.reshape(-1, width))
+        return parents
+
+    def _parents(self, candidates, heavy, target, rmsd):
+        """Return the ordered parent states for either host or device populations."""
+        if isinstance(candidates, tuple):
+            return self._resident_parents(candidates, heavy, target, rmsd)
+        indices = self._select_many(candidates, heavy, target, rmsd)
+        return [row.states[ids] for row, ids in zip(candidates, indices, strict=True)]
+
     def _search_batch(self, initial, ligands, buffers, search, rate):
         """Apply the search policy to batched pose populations with per-ligand selection."""
         if search.staged and search.steps >= 2 and max(map(len, initial)) > search.finalists:
@@ -834,7 +923,10 @@ class DockingSession:
             scouts = self._relax_many(initial, ligands, buffers, short_steps, rate, coordinates=False)
             survivors = [_scout_survivors(scout, search.finalists) for scout in scouts]
             return self._relax_many(survivors, ligands, buffers, search.steps - short_steps, rate * 0.65)
-        return self._relax_many(initial, ligands, buffers, search.steps, rate)
+        resident = (self._resident and self._rank_on_gpu and self.batched_select
+                    and not search.staged and not self._flex and self.scoring == "vina"
+                    and search.finalists <= _SELECT_LIMIT and max(map(len, initial)) <= 2048)
+        return self._relax_many(initial, ligands, buffers, search.steps, rate, resident=resident)
 
     def _download(self, destination, buffer):
         """Copy data from the GPU and record the transfer under profiling."""
@@ -1233,19 +1325,19 @@ class DockingSession:
             initial = []
             count = search.starts // 2
             radius, angle = (1.8, 0.65) if round_number % 2 == 0 else (0.9, 0.36)
-            elites = self._select_many(candidates, heavy, search.finalists, 1.6)
-            for candidate, rng, ligand, elite in zip(candidates, rngs, ligands, elites,
-                                                     strict=True):
-                offspring = candidate.states[rng.choice(elite, size=count)].copy()
+            parents = self._parents(candidates, heavy, search.finalists, 1.6)
+            candidates = None
+            for selected, rng, ligand in zip(parents, rngs, ligands, strict=True):
+                # Draw indices into the same ordered parent set with the original RNG.
+                offspring = selected[rng.choice(len(selected), size=count)].copy()
                 _mutate(rng, offspring, radius, angle)
                 fresh = self._initial_states(rng, max(count // 8, 1), ligand)
-                initial.append(np.concatenate((candidate.states[elite], offspring, fresh)))
+                initial.append(np.concatenate((selected, offspring, fresh)))
             candidates = self._search_batch(initial, ligands, buffers, search,
                                             0.28 if round_number == 0 else 0.22)
 
-        final = [candidate.states[chosen] for candidate, chosen in
-                 zip(candidates, self._select_many(candidates, heavy, search.finalists, 1.25),
-                     strict=True)]
+        final = self._parents(candidates, heavy, search.finalists, 1.25)
+        candidates = None
         explored = time.perf_counter()
         refined = self._relax_many(final, ligands, buffers, search.refine_steps, 0.13, exact=True)
         poses = [self._poses(candidate, ligand, mask, num_modes) for candidate, ligand, mask
