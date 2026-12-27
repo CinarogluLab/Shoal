@@ -5,6 +5,8 @@
 | File | Responsibility |
 | --- | --- |
 | [shoal/cli.py](../shoal/cli.py) | Validate input and output paths, assign ligands to workers, and write PDBQT output. |
+| [shoal/autotune.py](../shoal/autotune.py) | Run an optional worker and batch sweep through the same CLI dispatch path as a production screen. |
+| [shoal/survivors.cuh](../shoal/survivors.cuh) | Rank, filter and gather parent poses on CUDA for eligible batches. |
 | [shoal/engine.py](../shoal/engine.py) | Own GPU sessions, build receptor maps, schedule pose search, and rank results. |
 | [shoal/docking.cl](../shoal/docking.cl) | Build interaction maps, evaluate scores and gradients, relax poses, and filter near-duplicates. |
 | [shoal/_cuda_backend.py](../shoal/_cuda_backend.py) | Adapt the shared kernels to CUDA C++, compile them, and manage CUDA streams and device buffers. |
@@ -12,7 +14,7 @@
 | [shoal/flexible.py](../shoal/flexible.py) | Parse split receptors and add side-chain atoms and torsions to each ligand's job. |
 | [shoal/autogrid.py](../shoal/autogrid.py) | Check and read AutoGrid4 maps. |
 | [shoal/gnina.py](../shoal/gnina.py) | Call an installed GNINA executable to rerank retained poses. |
-| [scripts/build_native.py](../scripts/build_native.py) | Package the CLI, dependencies, and OpenCL source for the host platform. |
+| [scripts/build_native.py](../scripts/build_native.py) | Package the CLI, dependencies, and OpenCL and CUDA kernel sources for the host platform. |
 
 ## How a docking run is scheduled
 
@@ -26,7 +28,7 @@ The CLI's `--workers` setting controls independent processes on one GPU. `--batc
 
 The host derives `relax_batch` from the `relax` kernel body so single-ligand and batched launches use the same scoring and optimization code. If you change the `relax` signature, the initial pose index, or the packed job layout, inspect `_batch_source()` and `_relax_many()` together. Check single-ligand and batch outputs with the same seed, scorer, and explicitly selected refinement policy. Automatic staging may choose different policies according to the effective batch size.
 
-The CUDA backend derives its kernels from that same source. Changes to vector
+The CUDA backend derives scoring and refinement kernels from that same source. Changes to vector
 operations, relaxation scratch arrays, or barrier placement also need a CUDA
 smoke test. CUDA packs two poses into a block, with independent scratch and
 warp synchronization for each pose.
@@ -57,6 +59,12 @@ result.write("imatinib_out.pdbqt")
 
 Keep the same session to dock more ligands against that receptor and box. For batched calls, `max_jobs` sets the cap for that session. Timing fields in each batched result describe the whole batch and are repeated across its ligands. For library throughput, time the full run and divide the number of successfully docked ligands by the elapsed seconds.
 
+## Check a scheduling change
+
+Run [the tuning pilot](../README.md#tune-gpu-batch-settings-optional) on representative ligands and confirm the selected flags on a larger screen. The tuner measures the time spent dispatching each sample, including setup and pose output. The JSON report records each trial. Keep the GPU, scoring function, search settings and inputs fixed when comparing versions.
+
+For rigid Vina screening, the CUDA CLI can prepare a window of up to 16 batches in parallel with GPU work. It groups the jobs by kernel shape and writes the summary in input order. The device selection path uses a fixed refinement schedule and returns selected parent states to the CPU for reseeding. If a pair lies near the diversity cutoff, the engine falls back to the host-assisted selection for that ligand. Check the metadata offsets in both `engine.py` and `survivors.cuh` after changing the job layout.
+
 ## Run tests
 
 ```sh
@@ -64,6 +72,6 @@ python -m pip install -e . pytest
 python -m pytest -q
 ```
 
-The suite covers PDBQT parsing, map validation, scoring, flexible torsions, GNINA output handling, and worker sharding. The CLI worker test checks that serial and concurrent runs produce the same poses and that successful outputs survive a malformed ligand. GPU-dependent tests skip if an OpenCL GPU is unavailable. Before changing a scoring function, run the scorer and flexible docking tests on an actual GPU.
+The suite covers PDBQT parsing, map validation, scoring, flexible torsions, GNINA output handling, and worker sharding. The CLI worker test checks that serial and concurrent runs produce the same poses and that successful outputs survive a malformed ligand. Install the CUDA extra with `python -m pip install -e ".[cuda]"` on an NVIDIA machine to exercise CUDA selection. The CUDA tests check exact pose and energy agreement, ties, near-cutoff distances and large final launches. Tests for a backend can skip if its runtime or hardware is unavailable. Before changing a scoring function, run the scorer and flexible docking tests on an actual GPU.
 
 See [Build from source](../README.md#build-from-source) to package an executable.

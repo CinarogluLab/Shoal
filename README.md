@@ -12,7 +12,7 @@ Shoal docks prepared small molecules into protein binding sites on a GPU. It sup
 
 ## Install
 
-Download a precompiled bundle from the [latest release](https://github.com/QuantumAI4Bio/Shoal/releases/latest). Windows and Linux x86-64 bundles support optional CUDA setup. Run `shoal --version` to check your build. The optional tuner is available in v0.1.3 and later. For the [new CUDA optimizations](#cuda-library-screening-in-014), use v0.1.4 or later, or [install this PR from source](#build-from-source). Retune after upgrading.
+Download a precompiled bundle from the [latest release](https://github.com/QuantumAI4Bio/Shoal/releases/latest). Windows and Linux x86-64 bundles support optional CUDA setup. Run `shoal --version` to check your build. The optional tuner is available in v0.1.3 and later. For the [new CUDA optimizations](#cuda-library-screening-in-014), use v0.1.4 or later, or [install the current source](#build-from-source). Retune after upgrading.
 
 | Platform | Release archive |
 | --- | --- |
@@ -231,11 +231,9 @@ python -m pip install .
 python -m shoal --list-devices
 ```
 
-To try the CUDA changes from [PR #2](https://github.com/QuantumAI4Bio/Shoal/pull/2) before they reach a tagged release, use a fresh checkout on a supported NVIDIA machine. Activate a Python environment before installing.
+For CUDA on a supported NVIDIA GPU, run these commands in the repository root using the same Python environment. Check the version and device list before starting a screen.
 
 ```sh
-git clone --branch perf/cuda-batch-selection https://github.com/QuantumAI4Bio/Shoal.git Shoal-cuda
-cd Shoal-cuda
 python -m pip install ".[cuda]"
 python -m shoal --version
 python -m shoal --backend cuda --list-devices
@@ -259,7 +257,7 @@ python scripts/build_native.py --output-root dist --archive
 
 The executable and its libraries are under `dist/<platform>/shoal/`. The archive goes in `dist/`. The build bundles Python, Shoal, and the kernel sources. Build with CPython 3.12 on Windows or Linux x86-64 to use the optional `install-cuda` command. Run `--list-devices` or `--backend cuda --list-devices` and the one-ligand example on the target machine to verify GPU execution.
 
-To run the tests, install `pytest` and run `python -m pytest -q`. GPU-dependent tests skip when no OpenCL GPU is present.
+To run the tests, install `pytest` and run `python -m pytest -q`. The OpenCL and CUDA tests require their respective runtimes and hardware. Install the `cuda` extra to run the CUDA selection tests.
 
 The [developer guide](docs/development.md) covers the source layout, GPU kernels, and Python API.
 
