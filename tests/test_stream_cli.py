@@ -130,3 +130,15 @@ def test_stream_outputs_match_reference(tmp_path, starts, steps):
         folder.rename(tmp_path / f"out{streams}")
     assert len(files[0]) == 81 and all(group == files[0] for group in files[1:])
     assert all(csv_bytes == scores[0] for csv_bytes in scores[1:])
+
+
+def test_stream_groups_keep_short_tails_in_their_shape():
+    """A larger ligand must not widen the last short batch of smaller ones."""
+    sizes = [40, 14, 16, 30, 16, 14, 15, 48]
+    ligands = [SimpleNamespace(coords=range(n), axes=()) for n in sizes]
+    session = SimpleNamespace(prepare_ligand=lambda item: item,
+                              _shape_for=lambda n, t: ((n + 15) // 16 * 16, 8))
+    jobs = [(i, i) for i in range(len(sizes))]
+    first = SimpleNamespace(result=lambda: ligands)
+    groups = runner._groups(session, jobs, None, first, {}, 3)
+    assert [[i for _, i, _ in group] for group in groups] == [[1, 2, 4], [5, 6], [3], [0, 7]]

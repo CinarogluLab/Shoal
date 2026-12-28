@@ -124,7 +124,7 @@ extern "C" __global__ void gather_resident(const float *states, const int *jobs,
         out[k]=states[packet[2+k/width]*width+k%width];
 }
 
-#ifdef SHOAL_CUDA_PIPELINE
+#if defined(SHOAL_CUDA_VINA) && MAX_ATOMS == 128
 // The CPU needs only the parent count and the status for each ligand.
 extern "C" __global__ void parent_headers(const int *packet, int *headers, int n, int stride) {
     int id = blockIdx.x * blockDim.x + threadIdx.x;

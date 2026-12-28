@@ -185,9 +185,9 @@ inline float2 contact(float r, int t1, int t2) {
 #endif
 }
 
-#if defined(SHOAL_CUDA_PIPELINE) && MAX_ATOMS <= WIDTH
-// In this rigid Vina specialization every atom owns a lane. Cache the radii
-// and contact predicates once per pose, keeping contact()'s arithmetic order.
+#if defined(SHOAL_CUDA_VINA) && MAX_ATOMS <= 64
+// Each lane owns at most two atoms. Cache radii and contact predicates
+// once per pose, keeping contact()'s arithmetic order.
 #define SHOAL_PAIR_MASKS
 inline float2 pair_meta(float r, float ri, float rj, int hyd, int hb) {
     float d = r - ri - rj;
@@ -779,10 +779,17 @@ inline float4 interpolate_map(
 ) {
     int base = type * dims.w + index3(p, dims.xyz);
     int dy = dims.x, dz = dims.x * dims.y;
+#ifdef SHOAL_CUDA_VINA
+    float a = __ldg(maps + base),          b = __ldg(maps + base + 1);
+    float c = __ldg(maps + base + dy),     d = __ldg(maps + base + dy + 1);
+    float e = __ldg(maps + base + dz),     g = __ldg(maps + base + dz + 1);
+    float h = __ldg(maps + base + dy + dz), i = __ldg(maps + base + dy + dz + 1);
+#else
     float a = maps[base],          b = maps[base + 1];
     float c = maps[base + dy],     d = maps[base + dy + 1];
     float e = maps[base + dz],     g = maps[base + dz + 1];
     float h = maps[base + dy + dz], i = maps[base + dy + dz + 1];
+#endif
     float ab = mix(a, b, f.x), cd = mix(c, d, f.x);
     float eg = mix(e, g, f.x), hi = mix(h, i, f.x);
     float bottom = mix(ab, cd, f.y), top = mix(eg, hi, f.y);
@@ -1174,8 +1181,21 @@ kernel void keep_poses(
     selection[0] = chosen;
 }
 
+#ifdef SHOAL_FAST_PAIR
+// threadIdx.y indexes poses. A short final block may have only the low half
+// of its last warp active. Ballots must also use pose-local bit numbers.
+#if WIDTH == 16
+#define POSE_BASE ((threadIdx.y & 1) * 16)
+#define POSE_MASK (0xffffu << POSE_BASE)
+#else
+#define POSE_BASE 0
+#define POSE_MASK 0xffffffffu
+#endif
+#define POSE_BALLOT(test) (__ballot_sync(POSE_MASK, (test)) >> POSE_BASE)
+#endif
+
 #ifdef SHOAL_WARP_REDUCE
-// One full 32-lane NVIDIA warp owns each pose. Every lane gets the same sum.
+// Every lane gets the same sum. A 16-atom pose omits the initial add of zero.
 inline float warp_sum(float value) {
     for (int offset = WIDTH / 2; offset > 0; offset >>= 1) {
         uint other;
@@ -1243,7 +1263,10 @@ kernel void relax(
     local int improved;
 #endif
     float2 best_value = (float2)(INFINITY);
-#if MAX_PARAMETERS > 2 * WIDTH
+#ifdef SHOAL_PAIR_MASKS
+    // 6 rigid parameters plus at most 16 torsions fit in one lane per parameter.
+    float first = 0.0f, second = 0.0f;
+#elif MAX_PARAMETERS > 2 * WIDTH
     float4 first = (float4)(0), second = (float4)(0);
 #else
     float2 first = (float2)(0), second = (float2)(0);
@@ -1251,18 +1274,42 @@ kernel void relax(
     for (int j = lane; j < stride; j += WIDTH) p[j] = initial[pose * stride + j];
 
 #ifdef SHOAL_PAIR_MASKS
-    // The prepared rigid Vina peer lists are unique and in ascending order.
+    // The prepared rigid peer lists are unique and in ascending order.
+#if MAX_ATOMS <= WIDTH
     uint peer_bits = 0;
     if (lane < atoms)
         for (int k = peer_offsets[lane]; k < peer_offsets[lane + 1]; ++k)
             peer_bits |= 1u << peers[k];
     int type_self = lane < atoms ? (int)base[lane].w : -1;
     float radius_self = type_self >= 0 ? RADII[type_self] : 0.0f;
-    uint hyd_mask = __ballot_sync(0xffffffffu, hydrophobic(type_self));
-    uint d_mask = __ballot_sync(0xffffffffu, donor(type_self));
-    uint a_mask = __ballot_sync(0xffffffffu, acceptor(type_self));
+    uint hyd_mask = POSE_BALLOT(hydrophobic(type_self));
+    uint d_mask = POSE_BALLOT(donor(type_self));
+    uint a_mask = POSE_BALLOT(acceptor(type_self));
     hyd_mask = hydrophobic(type_self) ? hyd_mask : 0u;
     uint hb_mask = (donor(type_self) ? a_mask : 0u) | (acceptor(type_self) ? d_mask : 0u);
+#else
+    ulong peer_bits0 = 0, peer_bits1 = 0;
+    if (lane < atoms)
+        for (int k = peer_offsets[lane]; k < peer_offsets[lane + 1]; ++k)
+            peer_bits0 |= 1ULL << peers[k];
+    if (lane + WIDTH < atoms)
+        for (int k = peer_offsets[lane + WIDTH]; k < peer_offsets[lane + WIDTH + 1]; ++k)
+            peer_bits1 |= 1ULL << peers[k];
+    int type0 = lane < atoms ? (int)base[lane].w : -1;
+    int type1 = (lane + WIDTH) < atoms ? (int)base[lane + WIDTH].w : -1;
+    float radius0 = type0 >= 0 ? RADII[type0] : 0.0f;
+    float radius1 = type1 >= 0 ? RADII[type1] : 0.0f;
+    ulong hyd_all = (ulong)__ballot_sync(0xffffffffu, hydrophobic(type0)) |
+                    ((ulong)__ballot_sync(0xffffffffu, hydrophobic(type1)) << 32);
+    ulong d_all = (ulong)__ballot_sync(0xffffffffu, donor(type0)) |
+                  ((ulong)__ballot_sync(0xffffffffu, donor(type1)) << 32);
+    ulong a_all = (ulong)__ballot_sync(0xffffffffu, acceptor(type0)) |
+                  ((ulong)__ballot_sync(0xffffffffu, acceptor(type1)) << 32);
+    ulong hyd_mask0 = hydrophobic(type0) ? hyd_all : 0ULL;
+    ulong hyd_mask1 = hydrophobic(type1) ? hyd_all : 0ULL;
+    ulong hb_mask0 = (donor(type0) ? a_all : 0ULL) | (acceptor(type0) ? d_all : 0ULL);
+    ulong hb_mask1 = (donor(type1) ? a_all : 0ULL) | (acceptor(type1) ? d_all : 0ULL);
+#endif
 #endif
     for (int step = 0; step <= iterations; ++step) {
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -1282,7 +1329,11 @@ kernel void relax(
 #endif
             );
 #ifdef SHOAL_PAIR_MASKS
+#if MAX_ATOMS <= WIDTH
             positions[i] = (float4)(point, radius_self);
+#else
+            positions[i] = (float4)(point, i < WIDTH ? radius0 : radius1);
+#endif
 #else
             positions[i] = (float4)(point, base[i].w);
 #endif
@@ -1292,7 +1343,11 @@ kernel void relax(
         for (int i = lane; i < atoms; i += WIDTH) {
             float4 point = positions[i];
 #ifdef SHOAL_PAIR_MASKS
+#if MAX_ATOMS <= WIDTH
             int type = type_self;
+#else
+            int type = i < WIDTH ? type0 : type1;
+#endif
 #else
             int type = (int)point.w;
 #endif
@@ -1344,8 +1399,15 @@ kernel void relax(
 #endif
                 float intra = 0.0f;
 #ifdef SHOAL_PAIR_MASKS
+#if MAX_ATOMS <= WIDTH
                 for (uint todo = peer_bits; todo; todo &= todo - 1) {
                     int peer = __ffs(todo) - 1;
+#else
+                ulong hyd_m = i < WIDTH ? hyd_mask0 : hyd_mask1;
+                ulong hb_m = i < WIDTH ? hb_mask0 : hb_mask1;
+                for (ulong todo = (i < WIDTH ? peer_bits0 : peer_bits1); todo; todo &= todo - 1) {
+                    int peer = __ffsll(todo) - 1;
+#endif
 #else
                 for (int k = peer_offsets[i]; k < peer_offsets[i + 1]; ++k) {
                     int peer = peers[k];
@@ -1358,8 +1420,13 @@ kernel void relax(
 #ifdef SHOAL_AD4
                         float2 value = ad4_contact(r, type, (int)other.w, charges[i], charges[peer]);
 #elif defined(SHOAL_PAIR_MASKS)
+#if MAX_ATOMS <= WIDTH
                         uint bit = 1u << peer;
                         float2 value = pair_meta(r, radius_self, other.w, hyd_mask & bit, hb_mask & bit);
+#else
+                        ulong bit = 1ULL << peer;
+                        float2 value = pair_meta(r, point.w, other.w, (hyd_m & bit) != 0ULL, (hb_m & bit) != 0ULL);
+#endif
 #elif defined(SHOAL_LIN_F9)
 #ifdef SHOAL_FLEX
                         int cross_pair = (i < ligand_atoms) != (peer < ligand_atoms);
@@ -1427,7 +1494,7 @@ kernel void relax(
         // translation, world-frame rotation and current rotatable bond axes.
         for (int j = lane; j < parameters; j += WIDTH) {
             float grad = 0.0f;
-#if defined(SHOAL_CUDA_PIPELINE) && MAX_ATOMS <= 64
+#ifdef SHOAL_PAIR_MASKS
             // One loop over rigid ligand atoms for all three kinds of DoF.
             // These shapes have at most one torsion mask word per atom.
             float3 pivot = translation;
@@ -1465,11 +1532,19 @@ kernel void relax(
                 }
             }
 #endif
+            float weight = j < 3 ? 1.0f : 0.52f;
+#ifdef SHOAL_PAIR_MASKS
+            // Match v0.1.7's vector update. Fusing the decay term instead
+            // changes the rounding and can alter which pose survives.
+            first = __fmaf_rn(0.15f, grad, 0.85f * first);
+            second = __fmaf_rn(0.02f * grad, grad, 0.98f * second);
+            update[j] = -scale * weight * first / (sqrt(second) + 1e-5f);
+#else
             int slot = j / WIDTH;
             first[slot] = 0.85f * first[slot] + 0.15f * grad;
             second[slot] = 0.98f * second[slot] + 0.02f * grad * grad;
-            float weight = j < 3 ? 1.0f : 0.52f;
             update[j] = -scale * weight * first[slot] / (sqrt(second[slot]) + 1e-5f);
+#endif
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (lane < 3) {

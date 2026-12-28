@@ -172,9 +172,9 @@ def stream_jobs(session, batches, search, seed, cap, streams):
     session.prepare_maps()
     session.context.synchronize()
     budget = _memory_budget(session, search, cap, streams)
-    # The largest shape needs no specialization. Smaller shapes are compiled
-    # once for the pipeline, without modifying the normal session's caches.
-    programs = {_SHAPES[-1]: session.program}
+    # Reuse loaded modules. Bind kernels per lane and leave the session's
+    # caches unchanged when the pipeline encounters a new shape.
+    programs = session._programs.copy()
     pending = deque()
     groups = iter(batches)
 
@@ -289,12 +289,11 @@ class _Lane(DockingSession):
         self.__dict__.update(vars(session))
         self.context = context
         self.queue = self._api.CommandQueue(context)
-        self._build_options = [*session._build_options, "-DSHOAL_CUDA_PIPELINE"]
         self._programs = programs
         self._kernels = {}
-        # The shape-independent pipeline kernels live in a specialized module.
-        self._kernels_for(_SHAPES[0])
-        self.program = copy(programs[_SHAPES[0]])
+        # Bind shape-independent kernels from the already loaded session module.
+        # Compile smaller relaxation kernels only when their shape is needed.
+        self.program = copy(session.program)
         self.program.functions = {}
         self._cluster_kernel = self.program.pose_conflicts
         self.selection = (self.program.rank_resident, self.program.pair_resident,

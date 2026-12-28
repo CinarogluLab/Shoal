@@ -20,14 +20,14 @@
 
 ## How a docking run is scheduled
 
-With `--streams 1` through `--streams 8`, one CUDA process holds the receptor maps. Each stream owns its pose buffers and handles separate batches. CPU threads overlap input and output with GPU work. The optional [tuner](stream-tuning.md) compares stream layouts against conventional output before recommending a setting.
+With `--streams 1` through `--streams 20`, one CUDA process holds the receptor maps. Each stream owns its pose buffers and handles separate batches. CPU threads overlap input and output with GPU work. The optional [tuner](stream-tuning.md) compares stream layouts against conventional output before recommending a setting.
 
 The conventional path works as follows.
 
 1. The CLI checks that output paths are unique before it assigns contiguous batches of ligand jobs to worker processes. Short libraries use fewer workers. The final worker also handles any partial tail batch.
 2. Each worker creates a `DockingSession` on the selected GPU and reuses receptor maps across its batches. Each worker owns a GPU context. Within a worker, a writer thread saves finished poses while the next batch docks.
 3. The session generates each ligand's initial pose population from its seed. A pose state stores translation, quaternion rotation, and torsions. For flexible docking the torsions include selected side chains, whose coordinates stay in the receptor frame.
-4. On the GPU, one 32-lane workgroup cooperates on each candidate pose. The search relaxes candidates against receptor maps, keeps low-scoring distinct poses, and reseeds from them for each configured round. The final pass uses direct receptor contacts for receptor-based scoring and the supplied AutoGrid4 maps for AD4.
+4. On the GPU, a group of 16 or 32 lanes cooperates on each candidate pose. The search relaxes candidates against receptor maps, keeps low-scoring distinct poses, and reseeds from them for each configured round. The final pass uses direct receptor contacts for receptor-based scoring and the supplied AutoGrid4 maps for AD4.
 5. The session ranks and filters refined poses, then returns a `Result` for each ligand. A flexible result writes the matching side-chain coordinates into each PDBQT model. Optional GNINA reranking happens after the GPU search.
 
 The CLI's `--workers` setting controls independent processes on one GPU. `--batch` caps the number of ligands in one worker's launch. The engine can split that batch further according to its memory estimate. `DockingSession.dock_many()` uses one session and batches one input list. It returns the results in input order even when it groups ligands by size internally.
@@ -36,8 +36,17 @@ The host derives `relax_batch` from the `relax` kernel body so single-ligand and
 
 The CUDA backend derives scoring and refinement kernels from that same source. Changes to vector
 operations, relaxation scratch arrays, or barrier placement also need a CUDA
-smoke test. CUDA packs two poses into a block, with independent scratch and
-warp synchronization for each pose.
+smoke test. Each pose has its own scratch space and synchronization mask.
+On Volta and newer GPUs, rigid Vina uses 16 lanes per pose for up to 16 atoms
+and eight torsions when shape specialization is enabled. Other shapes use 32 lanes.
+The CUDA backend packs eight poses per block for rigid Vina kernels up to
+64 atoms, four for the 128-atom kernel and two for other searches.
+Set `SHOAL_CUDA_POSES_PER_BLOCK` to 1, 2, 4 or 8 to benchmark a fixed layout.
+
+The rigid Vina kernels for up to 64 atoms cache pair membership and contact types
+as bit masks. Visit set bits from low to high to preserve the order of the prepared
+peer lists. The scalar optimizer updates use explicit fused multiply-adds to match
+the rounding of the vector updates in the largest kernel.
 
 ## Document code changes
 
@@ -69,7 +78,21 @@ Keep the same session to dock more ligands against that receptor and box. For ba
 
 Run [the tuning pilot](../README.md#tune-gpu-batch-settings-optional) on representative ligands and confirm the selected flags on a larger screen. The tuner measures the time spent dispatching each sample, including setup and pose output. The JSON report records each trial. Keep the GPU, scoring function, search settings and inputs fixed when comparing versions.
 
-For rigid Vina screening, the CUDA CLI can prepare a window of up to 16 batches in parallel with GPU work. It groups the jobs by kernel shape and writes the summary in input order. The device selection path uses a fixed refinement schedule and returns selected parent states to the CPU for reseeding. If a pair lies near the diversity cutoff, the engine falls back to the host-assisted selection for that ligand. Check the metadata offsets in both `engine.py` and `survivors.cuh` after changing the job layout.
+For rigid Vina screening, the CUDA CLI can prepare up to 512 inputs while the GPU works. It keeps the last partial batch of each kernel shape separate and writes the summary in input order. The device selection path uses a fixed refinement schedule and returns selected parent states to the CPU for reseeding. If a pair lies near the diversity cutoff, the engine falls back to the host-assisted selection for that ligand. Check the metadata offsets in both `engine.py` and `survivors.cuh` after changing the job layout.
+
+### Compare two CUDA stream builds
+
+Build the native helper in each source root with `python scripts/build_cuda_host.py`.
+Use a prepared index containing one absolute ligand path per line.
+
+```sh
+python scripts/benchmark_streams.py --baseline ../Shoal-before --receptor receptor.pdbqt --config box.txt --ligand-index ligands.txt --scoring vina
+```
+
+The script warms each build, alternates run order, and reports fresh-process
+times and median throughput. It stops if a job fails or a CSV or pose file
+differs. Defaults are three repeats, one worker, four streams, batch 32,
+512 starts and 60 steps. The search uses seed 42 and one output pose.
 
 ## Run tests
 

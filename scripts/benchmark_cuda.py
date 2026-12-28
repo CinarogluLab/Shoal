@@ -126,8 +126,8 @@ def main():
     index = args.output / "ligands.txt"
     index.write_text("".join(str(path.resolve()) + "\n" for path in ligands), encoding="utf-8")
     data = {"configuration": vars(args).copy(), "trials": [], "pairs": []}
-    data["configuration"]["cuda_poses_per_block"] = int(
-        os.environ.get("SHOAL_CUDA_POSES_PER_BLOCK", "2"))
+    override = os.environ.get("SHOAL_CUDA_POSES_PER_BLOCK")
+    data["configuration"]["cuda_poses_per_block"] = int(override) if override else "auto"
     results = args.output / "results.json"
     for i in range(args.repeats):
         order = ("opencl", "cuda") if i % 2 == 0 else ("cuda", "opencl")

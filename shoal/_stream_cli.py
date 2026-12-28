@@ -1,6 +1,6 @@
 """Bounded I/O for the opt-in CUDA library pipeline. CUDA stays on the main thread."""
 
-from collections import deque
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import csv
@@ -46,15 +46,15 @@ def _write_block(block, overwrite, quiet):
 
 def _prepare(session, chunk, native, outcomes):
     """Use the standard parser for inputs outside the small native layout."""
-    prepared = []
+    prepared = defaultdict(list)
     for (source, path), item in zip(chunk, native, strict=True):
         try:
             ligand = item if item is not None else session.prepare_ligand(source)
-            prepared.append((ligand, source, path))
+            shape = session._shape_for(len(ligand.coords), len(ligand.axes))
+            prepared[shape].append((ligand, source, path))
         except (OSError, ValueError) as exc:
             outcomes[path] = ("", "input_error", str(exc), "")
             cli._log(f"{source}: {exc}", error=True)
-    prepared.sort(key=lambda item: session._shape_for(len(item[0].coords), len(item[0].axes)))
     return prepared
 
 
@@ -66,8 +66,12 @@ def _groups(session, jobs, reader, first, outcomes, cap):
         if i + 512 < len(jobs):
             first = reader.submit(host_window, jobs[i + 512:i + 1024])
         window = _prepare(session, chunk, native, outcomes)
-        for j in range(0, len(window), cap):
-            yield window[j:j + cap]
+        # Keep a short tail in its own shape. A single larger ligand would
+        # otherwise force every pose in the tail to use a larger kernel.
+        for shape in sorted(window):
+            bucket = window[shape]
+            for j in range(0, len(bucket), cap):
+                yield bucket[j:j + cap]
 
 
 def _run(session, groups, args, search, outcomes, quiet):

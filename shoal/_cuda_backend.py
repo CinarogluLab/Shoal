@@ -44,7 +44,7 @@ def devices():
         memory = _checked(driver.cuDeviceTotalMem(handle))
         found.append(SimpleNamespace(
             handle=handle, name=name, architecture=f"sm_{major}{minor}", driver_version=driver_version,
-            platform=SimpleNamespace(name="CUDA"), vendor_id=0x10DE,
+            platform=SimpleNamespace(name="CUDA"), vendor_id=0x10DE, compute_capability=(major, minor),
             host_unified_memory=False, global_mem_size=memory, max_mem_alloc_size=memory,
             mem_base_addr_align=128, max_work_group_size=_checked(driver.cuDeviceGetAttribute(
                 attributes.CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, handle)),
@@ -199,19 +199,19 @@ def enqueue_copy(queue, destination, source, *, dst_offset=0):
     return event
 
 
-def _pack_pose_warps(source, warps):
-    """Give each warp in a CUDA block its own pose index and shared scratch."""
+def _pack_poses(source, poses_per_block):
+    """Give each pose in a CUDA block its own pose index and shared scratch."""
     start = source.index('extern "C" __global__ __launch_bounds__(WIDTH * 1 * 1) void relax(')
     kernels = source[start:].replace(
-        "__launch_bounds__(WIDTH * 1 * 1)", f"__launch_bounds__(WIDTH * {warps})",
+        "__launch_bounds__(WIDTH * 1 * 1)", f"__launch_bounds__(WIDTH * {poses_per_block})",
     )
     kernels = kernels.replace(
         "\n) {\n    int lane = get_local_id(0), pose = get_group_id(0) + pose_offset;",
         f"""
     , int launch_poses
 ) {{
-    int warp = threadIdx.y;
-    int index = blockIdx.x * {warps} + warp;
+    int slot = threadIdx.y;
+    int index = blockIdx.x * {poses_per_block} + slot;
     if (index >= launch_poses) return;
     int lane = threadIdx.x, pose = index + pose_offset;""",
     )
@@ -224,26 +224,26 @@ def _pack_pose_warps(source, warps):
     __shared__ float2 partial[WIDTH];
     __shared__ int improved;
 #endif""",
-        f"""    __shared__ float pose_state[{warps}][2 * (7 + MAX_TORSIONS) + MAX_PARAMETERS];
-    float *p = pose_state[warp], *best = p + 7 + MAX_TORSIONS;
+        f"""    __shared__ float pose_state[{poses_per_block}][2 * (7 + MAX_TORSIONS) + MAX_PARAMETERS];
+    float *p = pose_state[slot], *best = p + 7 + MAX_TORSIONS;
     float *update = best + 7 + MAX_TORSIONS;
-    __shared__ float2 pose_trig[{warps}][MAX_TORSIONS];
-    float2 *trig = pose_trig[warp];
-    __shared__ float4 pose_coords[{warps}][MAX_ATOMS], pose_grads[{warps}][MAX_ATOMS];
-    float4 *positions = pose_coords[warp], *gradients = pose_grads[warp];
+    __shared__ float2 pose_trig[{poses_per_block}][MAX_TORSIONS];
+    float2 *trig = pose_trig[slot];
+    __shared__ float4 pose_coords[{poses_per_block}][MAX_ATOMS], pose_grads[{poses_per_block}][MAX_ATOMS];
+    float4 *positions = pose_coords[slot], *gradients = pose_grads[slot];
 #ifndef SHOAL_WARP_REDUCE
-    __shared__ float2 pose_partial[{warps}][WIDTH];
-    __shared__ int pose_improved[{warps}];
-    float2 *partial = pose_partial[warp];
-    int &improved = pose_improved[warp];
+    __shared__ float2 pose_partial[{poses_per_block}][WIDTH];
+    __shared__ int pose_improved[{poses_per_block}];
+    float2 *partial = pose_partial[slot];
+    int &improved = pose_improved[slot];
 #endif""",
     )
-    if kernels.count("int launch_poses") != 2 or kernels.count("float *p = pose_state[warp]") != 2:
+    if kernels.count("int launch_poses") != 2 or kernels.count("float *p = pose_state[slot]") != 2:
         raise RuntimeError("Could not specialize both CUDA relaxation kernels")
     return source[:start] + kernels
 
 
-def _cuda_source(source, warps):
+def _cuda_source(source, poses_per_block):
     """Translate the limited OpenCL dialect in docking.cl to CUDA C++."""
     source = re.sub(r"\((float[2348]|int[234]|uint2)\)\(", r"\1(", source)
     source = re.sub(r"\.xyz\b", ".xyz()", source)
@@ -259,9 +259,9 @@ def _cuda_source(source, warps):
     )
     source = source.replace("kernel void", 'extern "C" __global__ void')
     source = source.replace("barrier(CLK_LOCAL_MEM_FENCE);", "__syncthreads();")
-    # Each relax workgroup is exactly one warp, so warp barriers order its shared state.
+    # Each pose owns independent shared scratch, even with two poses per warp.
     relax = source.index("void relax(")
-    source = source[:relax] + source[relax:].replace("__syncthreads();", "__syncwarp();")
+    source = source[:relax] + source[relax:].replace("__syncthreads();", "__syncwarp(POSE_MASK);")
     # Produce the same masks directly from the four warps in a comparison tile.
     start = source.index("    __shared__ uint tags[128];")
     end = source.index("\n}", start)
@@ -273,9 +273,9 @@ def _cuda_source(source, warps):
                             "int lane = get_local_id(0);")
     start = source.index("        uint other;")
     end = source.index("\n    }", start)
-    source = source[:start] + "        value += __shfl_xor_sync(0xffffffffu, value, offset);" + source[end:]
-    if warps > 1:
-        source = _pack_pose_warps(source, warps)
+    source = source[:start] + "        value += __shfl_xor_sync(POSE_MASK, value, offset, WIDTH);" + source[end:]
+    if poses_per_block > 1:
+        source = _pack_poses(source, poses_per_block)
     header = Path(__file__).with_name("cuda_vectors.cuh").read_text(encoding="utf-8")
     source += "\n" + Path(__file__).with_name("survivors.cuh").read_text(encoding="utf-8")
     return header + "\n" + source
@@ -315,15 +315,22 @@ class Program:
         self.context = context
         self.source = source
         self.functions = {}
-        self.warps = int(os.environ.get("SHOAL_CUDA_POSES_PER_BLOCK", "2"))
-        if self.warps not in (1, 2, 4, 8):
-            raise ValueError("SHOAL_CUDA_POSES_PER_BLOCK must be 1, 2, 4, or 8")
 
     def build(self, *, options):
         """Compile or load the SM-specific device binary."""
+        self.width = 32
+        default = 2
+        if "-DSHOAL_CUDA_VINA" in options:
+            atoms = int(re.search(r"#define MAX_ATOMS (\d+)", self.source).group(1))
+            self.width = 16 if atoms == 16 else 32
+            default = 8 if atoms <= 64 else 4
+        self.poses_per_block = int(os.environ.get("SHOAL_CUDA_POSES_PER_BLOCK", default))
+        if self.poses_per_block not in (1, 2, 4, 8):
+            raise ValueError("SHOAL_CUDA_POSES_PER_BLOCK must be 1, 2, 4, or 8")
+        source = self.source.replace("#define WIDTH 32", f"#define WIDTH {self.width}")
         flags = [f"--gpu-architecture={self.context.device.architecture}".encode(), b"--std=c++14"]
         flags.extend(option.encode() for option in options if option.startswith("-D"))
-        cubin = _compile(_cuda_source(self.source, self.warps), flags)
+        cubin = _compile(_cuda_source(source, self.poses_per_block), flags)
         self.context.activate()
         self.module = _checked(driver.cuModuleLoadData(cubin))
         self.context.modules.append(self.module)
@@ -343,7 +350,9 @@ class Kernel:
 
     def __init__(self, program, name):
         self.function = _checked(driver.cuModuleGetFunction(program.module, name.encode()))
-        self.warps = program.warps if name in ("relax", "relax_batch") else 1
+        relaxation = name in ("relax", "relax_batch")
+        self.width = program.width if relaxation else None
+        self.poses_per_block = program.poses_per_block if relaxation else 1
         self.arguments = None
 
     def __call__(self, queue, global_size, local_size, *args):
@@ -353,12 +362,16 @@ class Kernel:
         dims = tuple(global_size) + (1,) * (3 - len(global_size))
         grid = tuple((size + size_per_block - 1) // size_per_block
                      for size, size_per_block in zip(dims, block, strict=True))
-        if self.warps > 1:
+        # The engine expresses the grid in logical 32-lane workgroups. Convert
+        # only the physical block after counting poses, including a single pose.
+        if self.width is not None:
+            block = (self.width, self.poses_per_block, 1)
+        if self.poses_per_block > 1:
             poses, jobs, depth = grid
-            block = (32, self.warps, 1)
-            grid = ((poses + self.warps - 1) // self.warps, jobs, depth)
+            blocks = (poses + self.poses_per_block - 1) // self.poses_per_block
+            grid = (blocks, jobs, depth)
         if self.arguments is None:
-            count = len(args) + (self.warps > 1)
+            count = len(args) + (self.poses_per_block > 1)
             self.arguments = (ctypes.c_uint64 * (2 * count))()
             base = ctypes.addressof(self.arguments)
             self.addresses = (ctypes.c_void_p * count)(
@@ -371,7 +384,7 @@ class Kernel:
             else:
                 raw = arg.tobytes()
                 ctypes.memmove(self.addresses[i], raw, len(raw))
-        if self.warps > 1:
+        if self.poses_per_block > 1:
             self.arguments[2 * len(args)] = poses
         queue.context.activate()
         event = _Event(queue)

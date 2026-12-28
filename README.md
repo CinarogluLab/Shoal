@@ -227,6 +227,7 @@ found at the same seed.
 
 The following optimizations also work without streams for eligible searches.
 
+- **Rigid Vina.** CUDA caches atom pair information for ligands with up to 64 atoms and 16 torsions. On Volta and newer GPUs, ligands with up to 16 atoms and eight torsions can share a warp with a second pose.
 - **Batch preparation.** Shoal groups ligands by GPU kernel size within a window and prepares the next window while the GPU docks the current one. This requires more than one batch per worker and a batch cap above one. Either `--auto-stage` or `--no-sort-batches` disables this grouping. The CSV still follows input order.
 - **Pose selection.** For eligible fixed searches with up to 2,048 candidate poses per ligand and up to 256 finalists, CUDA ranks and selects parents on the GPU. Borderline distance comparisons can fall back to CPU-assisted selection.
 - **Duplicate checks.** The distance calculation stops as soon as the partial sum proves two poses are too far apart to be duplicates.

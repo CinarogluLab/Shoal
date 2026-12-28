@@ -80,3 +80,52 @@ def test_wide_final_pass(session, monkeypatch):
             assert pose.affinity == expected.affinity
             assert pose.intermolecular == expected.intermolecular
             assert pose.intramolecular == expected.intramolecular
+
+
+@pytest.mark.parametrize("exact", [False, True])
+@pytest.mark.parametrize("atoms", [16, 48, 64])
+def test_pair_masks_match_full_kernel(session, tmp_path, monkeypatch, atoms, exact):
+    """Exercise both half warps, 64-bit peer masks and unequal job lengths."""
+    if atoms == 16:
+        if not session._half_warp:
+            pytest.skip("Needs independent half-warp synchronization")
+        assert session._shape_for(17, 8) == (32, 8)
+        assert session._shape_for(16, 9) == (48, 12)
+    assert session._shape_for(atoms, 8)[0] == atoms
+    # The last eight atoms form a nested chain. Mixed atom types exercise
+    # pose-local contact ballots and the last atom sets the highest peer bit.
+    lines = ["ROOT"]
+    root = atoms - 8
+    for i in range(1, atoms + 1):
+        if i == root + 1:
+            lines.append("ENDROOT")
+        if i > root:
+            lines.append(f"BRANCH {i-1} {i}")
+        x, y, z = 1.2 * (i - root), 0.6 * (i % 2), 0.3 * (i % 3)
+        kind = {root-7: "OA", root: "A", atoms-2: "N", atoms-1: "HD"}.get(i, "C")
+        lines.append(f"ATOM  {i:5d}  C   UNL     1    {x:8.3f}{y:8.3f}{z:8.3f}"
+                     f"  1.00  0.00     0.000 {kind}")
+    lines.extend(f"ENDBRANCH {i-1} {i}" for i in range(atoms, root, -1))
+    path = tmp_path / "chain.pdbqt"
+    path.write_text("\n".join([*lines, "TORSDOF 8", ""]))
+    ligand = session.prepare_ligand(path)
+    assert any(atoms - 1 in peers for peers in ligand.peers)
+    session.prepare_maps()
+    rng = np.random.default_rng(101)
+    starts = [session._initial_states(rng, n, ligand) for n in (19, 9)]
+    ligands = [ligand, ligand]
+    buffers = session._batch_buffers(ligands)
+
+    def relax():
+        """Run the same initial states with the current kernel shape."""
+        return session._relax_many(starts, ligands, buffers, 12, 0.22, exact=exact)
+
+    small = relax()
+    monkeypatch.setattr(session, "_half_warp", False)
+    # Also compare the half warp against its 32-lane specialization.
+    for shapes in ((True, False) if atoms == 16 else (False,)):
+        monkeypatch.setattr(session, "shapes", shapes)
+        for actual, expected in zip(small, relax(), strict=True):
+            assert actual.states.tobytes() == expected.states.tobytes()
+            assert actual.scores.tobytes() == expected.scores.tobytes()
+            assert session._coordinates(actual).tobytes() == session._coordinates(expected).tobytes()

@@ -236,8 +236,7 @@ def tune(args, center, size, search, num_modes, gnina):
     if args.tune_streams:
         _log("Checking CUDA streams in one process against a conventional one-worker reference. "
              "Each successful trial must match its scores and poses byte for byte.")
-    # The streaming kernels have their own compilation cache. Warm both paths
-    # before timing so the first random stream count does not pay for compilation.
+    # Warm both dispatch paths before timing, including native I/O for streams.
     warmup = sample[:8]
     for streams in ((0, 1) if args.tune_streams else (0,)):
         if _trial(args, center, size, warmup, search, num_modes, gnina, 1, len(warmup), streams) is None:

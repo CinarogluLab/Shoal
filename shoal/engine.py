@@ -40,6 +40,7 @@ _BATCH_JOBS = 32
 # can take, and that reservation decides how many poses fit on a compute unit
 # at once. Building the same kernel at smaller bounds lets drug-sized ligands
 # keep more poses in flight. The last entry is the scope limit.
+_HALF_WARP_SHAPE = (16, 8)
 _SHAPES = ((32, 8), (48, 12), (64, 16), (128, 32))
 _FLEX_SHAPES = ((160, 64), (MAX_FLEX_ATOMS, MAX_FLEX_TORSIONS))
 _VARIANTS = ("baseline", "optimized", "ranked")
@@ -295,20 +296,36 @@ def _xyz(value, label):
 def _tiles(receptor, origin, dims, spacing, cutoff=8.0):
     """Pack receptor atom indices that may contact any point in each grid tile."""
     counts = (dims + _TILE - 1) // _TILE
-    z, y, x = np.indices(tuple(counts[::-1]), dtype=np.int32)
-    starts = np.column_stack((x.ravel(), y.ravel(), z.ravel())) * _TILE
-    lo = origin + (starts * spacing).astype(np.float32)
-    # Include the interval to the next tile for continuous-coordinate scoring.
-    hi = origin + (np.minimum(starts + _TILE, dims - 1) * spacing).astype(np.float32)
+
+    # All tiles along an axis reuse the same intervals. Compute each atom's
+    # squared distance to each interval once, including the next tile boundary
+    # for continuous-coordinate scoring.
+    def distances(axis):
+        """Return squared distances indexed by tile coordinate and receptor atom."""
+        start = np.arange(counts[axis], dtype=np.int32) * _TILE
+        stop = np.minimum(start + _TILE, dims[axis] - 1)
+        low = origin[axis] + (start * spacing).astype(np.float32)
+        high = origin[axis] + (stop * spacing).astype(np.float32)
+        point = receptor[:, axis]
+        return np.square(np.maximum(low[:, None] - point, point - high[:, None]).clip(min=0))
+
+    dx, dy, dz = map(distances, range(3))
+    z, y, x = (a.ravel() for a in np.indices(tuple(counts[::-1]), dtype=np.int32))
     cutoff2 = cutoff * cutoff + 0.001
-    offsets = [0]
+    offsets = np.zeros(len(x) + 1, dtype=np.int32)
     indices = []
-    for low, high in zip(lo, hi, strict=True):
-        distance = np.maximum(low - receptor, receptor - high).clip(min=0)
-        selected = np.flatnonzero(np.einsum("ij,ij->i", distance, distance) <= cutoff2)
-        indices.append(selected)
-        offsets.append(offsets[-1] + len(selected))
-    return counts, np.asarray(offsets, dtype=np.int32), np.concatenate(indices).astype(np.int32)
+    # Bound temporary matrices to about 512 KiB each (or one row). Row-major
+    # traversal retains both tile order and the original receptor summation order.
+    chunk = max(1, 131072 // max(1, len(receptor)))
+    for start in range(0, len(x), chunk):
+        stop = min(start + chunk, len(x))
+        distance = dx[x[start:stop]] + dy[y[start:stop]]
+        distance += dz[z[start:stop]]
+        keep = distance <= cutoff2
+        offsets[start + 1:stop + 1] = keep.sum(axis=1, dtype=np.int32)
+        indices.append(np.nonzero(keep)[1].astype(np.int32))
+    np.cumsum(offsets, out=offsets)
+    return counts, offsets, np.concatenate(indices)
 
 
 def _pack4(coords, types=None):
@@ -496,13 +513,16 @@ class DockingSession:
         self._source = Path(__file__).with_name("docking.cl").read_text(encoding="utf-8")
         self._build_options = ["-cl-std=CL1.2"]
         self._resident = backend == "cuda"
+        rigid_vina = self._resident and scoring == "vina" and flex is None
         # Rigid Vina CUDA batches can refine all finalists together, e.g.
         # 16 ligands × 48 finalists. Other backends and scorers retain their limit.
-        self._final_launch_limit = (
-            _POSES_PER_LAUNCH if backend == "cuda" and scoring == "vina" and flex is None else 256
-        )
+        self._final_launch_limit = _POSES_PER_LAUNCH if rigid_vina else 256
         if self._resident:
             self._build_options.append("-DSHOAL_FAST_PAIR")
+        if rigid_vina:
+            self._build_options.append("-DSHOAL_CUDA_VINA")
+        # Volta and newer can synchronize the two halves of a warp independently.
+        self._half_warp = rigid_vina and self.device.compute_capability >= (7, 0)
         if scoring != "vina":
             self._build_options.append(f"-DSHOAL_{scoring.upper()}")
         if flex is not None:
@@ -613,6 +633,8 @@ class DockingSession:
     def _shape_for(self, atoms, torsions):
         """Pick the smallest built kernel shape that still holds this ligand."""
         shapes = _SHAPES if self.shapes else _SHAPES[-1:]
+        if self.shapes and self._half_warp:
+            shapes = (_HALF_WARP_SHAPE, *shapes)
         if self._flex:
             shapes += _FLEX_SHAPES
         for shape in shapes:
