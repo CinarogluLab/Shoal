@@ -389,10 +389,10 @@ def _parse_torsion_tree(lines, path, *, require_torsdof=True):
                   1.0 + 0.05846 * n_rotors, lines, atom_lines)
 
 
-# The opt-in CUDA stream path alone needs the host DLL. Keep even its ctypes
-# bindings out of regular structure imports, including on non-Windows systems.
+# The opt-in CUDA stream path alone needs the host library. Keep its ctypes
+# bindings out of regular structure imports.
 def host_available():
-    """Return whether this checkout has a compatible Windows host library."""
+    """Return whether this checkout has a compatible native host library."""
     from ._cuda_host import host_available as available
     return available()
 

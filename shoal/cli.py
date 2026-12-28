@@ -165,7 +165,7 @@ def _parser(*, tuning=False):
     if not tuning:
         gpu.add_argument("--list-devices", action="store_true", help="list GPUs for the selected backend and exit")
         gpu.add_argument("--streams", type=int, choices=range(5), default=0,
-                         help="CUDA batch streams in one process (1–4, Windows native build, "
+                         help="CUDA batch streams in one process (1–4, Windows or Linux x86-64 native build, "
                               "fixed rigid top-1 Vina). 0 uses the conventional worker path.")
         gpu.add_argument("--batch", type=int, default=16, help="ligands per worker's GPU batch (default: %(default)s)")
         gpu.add_argument("--workers", type=int, default=7,
@@ -587,16 +587,19 @@ def _dispatch(args, center, size, shards, search, candidate_modes, gnina, summar
 
 
 def _stream_requirements(args):
-    """Limit the opt-in batch pipeline to validated rigid screening configurations."""
+    """Limit the opt-in batch pipeline to supported rigid screening configurations."""
+    from ._cuda_pipeline import _STREAM_BUDGETS
+
     if args.backend != "cuda" or args.workers != 1 or not args.warp_reduce:
         raise ValueError("--streams requires --backend cuda --workers 1 --warp-reduce")
     if (args.scoring != "vina" or args.vina_weights or args.flex or args.maps or args.gnina_rescore
             or args.num_modes != 1 or args.share_receptor_maps is True):
         raise ValueError("--streams requires rigid default Vina scoring and --num-modes 1")
     if (args.staged or args.auto_stage or args.no_sort_batches or args.no_shapes
-            or (args.starts, args.steps) not in {(512, 60), (2048, 60), (2048, 120)}
+            or (args.starts, args.steps) not in _STREAM_BUDGETS
             or (args.rounds, args.finalists, args.refine_steps) != (3, 48, 54)):
-        raise ValueError("--streams requires fixed refinement at 512/60, 2048/60 or 2048/120 "
+        budgets = ", ".join(f"{starts}/{steps}" for starts, steps in _STREAM_BUDGETS)
+        raise ValueError(f"--streams requires fixed refinement at one of {budgets} (starts/steps) "
                          "with default rounds, finalists, final steps, shapes and sorting")
     if not 2 <= args.batch <= 64 or args.seed < 0:
         raise ValueError("--streams needs a batch cap between 2 and 64 and a nonnegative seed")

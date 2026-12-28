@@ -1,10 +1,21 @@
-// Private Windows x64 ABI for the optional CUDA host pipeline. No CUDA SDK needed.
+// Private x86-64 ABI for the optional CUDA host pipeline. No CUDA SDK needed.
 #pragma once
 
 #include <cstdint>
 #include <string_view>
 
+#ifdef _WIN32
 #define PUBLIC extern "C" __declspec(dllexport)
+using PathChar = wchar_t;
+inline constexpr char newline[] = "\r\n";
+#elif defined(__linux__) && defined(__x86_64__)
+#define PUBLIC extern "C" __attribute__((visibility("default")))
+using PathChar = char;
+inline constexpr char newline[] = "\n";
+#else
+#error Unsupported host platform
+#endif
+static_assert(sizeof(void*) == 8);
 
 constexpr int max_atoms = 64;
 constexpr int max_torsions = 32;
@@ -45,5 +56,5 @@ inline bool atom_line(std::string_view line) {
 bool read_tree(std::string_view input, const uint8_t* symbols, uint8_t* kinds, Record& row);
 bool topology(Record& row, const uint8_t* kinds, const double* radii, const int* tags);
 
-PUBLIC int emit_top(const wchar_t* name, const char* raw, int length, const char* header,
+PUBLIC int emit_top(const PathChar* name, const char* raw, int length, const char* header,
                     const float* coords, int atoms) noexcept;

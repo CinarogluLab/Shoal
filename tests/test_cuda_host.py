@@ -1,6 +1,8 @@
-"""CPU-only checks for the optional Windows host DLL and Python fallbacks."""
+"""CPU-only checks for the optional native host library and Python fallbacks."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import os
 from pathlib import Path
 import sys
 
@@ -15,8 +17,8 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 SMALL = EXAMPLES / "p69.pdbqt"
 NESTED = EXAMPLES / "1iep" / "ligand.pdbqt"
 requires_dll = pytest.mark.skipif(
-    sys.platform != "win32" or not native._DLL.is_file(),
-    reason="Build the optional Windows DLL with python scripts/build_cuda_host.py",
+    not native.supported_platform() or not native._DLL.is_file(),
+    reason="Build the optional native library with python scripts/build_cuda_host.py",
 )
 
 
@@ -86,7 +88,7 @@ def test_window_and_compact_match_python(tmp_path, monkeypatch):
     monkeypatch.setattr(native, "_WINDOW", 2)
     chain = tmp_path / "chain.pdbqt"
     chain.write_bytes(_chain(64, 32).encode())
-    rigid = tmp_path / "rigid-µ.pdbqt"
+    rigid = tmp_path / "rigid-Âµ.pdbqt"
     atoms = "".join(_atom(i, k) for i, k in enumerate(sorted(structure._CANONICAL), 1))
     rigid.write_bytes(("ROOT\n" + atoms + "ENDROOT\nTORSDOF 0").replace("\n", "\r\n").encode())
     paths = [rigid, SMALL, NESTED, chain]
@@ -132,7 +134,7 @@ def test_fallback_slots_and_file_size_boundaries(tmp_path):
     """Preserve positions for missing files, non-ASCII, oversized and unusual records."""
     valid = _chain(1, 0)
     paths = [tmp_path / "missing", str(SMALL) + "\0other"]
-    samples = [_chain(65, 0), "REMARK µ\n" + valid, "USER extra\n" + valid,
+    samples = [_chain(65, 0), "REMARK Âµ\n" + valid, "USER extra\n" + valid,
                valid.replace("\n", "\r")]
     for size in (8191, 8192, 65535, 65536):
         samples.append(valid + "REMARK ".ljust(size - len(valid)))
@@ -150,7 +152,7 @@ def test_fallback_slots_and_file_size_boundaries(tmp_path):
 
 @requires_dll
 def test_exclusive_emit_and_mixed_statuses(tmp_path):
-    """Match Windows text bytes and report each failure independently in one batch."""
+    """Match platform text bytes and report each failure independently in one batch."""
     ligand, = structure.host_window([(SMALL, None)])
     coords = ligand.coords.copy()
     coords[0] = [-0., 0.0625, -0.1875]
@@ -158,7 +160,7 @@ def test_exclusive_emit_and_mixed_statuses(tmp_path):
     result = Result(ligand, [pose], {})
     reference = tmp_path / "expected"
     Result(structure.read_ligand(SMALL), [pose], {}).write(reference)
-    first, second, skipped = (tmp_path / name for name in ("one-µ", "two", "skip"))
+    first, second, skipped = (tmp_path / name for name in ("one-Âµ", "two", "skip"))
     metrics = {}
     assert structure.host_save(result, first, metrics)
     with pytest.raises(OSError):
@@ -190,3 +192,46 @@ def test_writer_declines_unsafe_or_unsupported_buffers(tmp_path):
     ligand.lines.append("REMARK changed")
     assert not structure.host_save(Result(ligand, [pose], {}), path)
     assert not path.exists()
+
+
+@requires_dll
+def test_concurrent_exclusive_writes(tmp_path):
+    """Only one thread can publish the destination. No temp files should remain."""
+    ligand = structure.read_compact(SMALL)
+    pose = Pose(ligand.coords.copy(), -7.5, 0, 0, 0, 0)
+    result = Result(ligand, [pose], {})
+    dest = tmp_path / "shared.pdbqt"
+
+    def publish(_):
+        return structure.host_save_many([(SMALL, dest, result)])[0]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sorted(pool.map(publish, range(16))) == [-1] * 15 + [1]
+    assert list(tmp_path.iterdir()) == [dest]
+    reference = tmp_path / "reference"
+    result.write(reference)
+    assert dest.read_bytes() == reference.read_bytes()
+
+
+@requires_dll
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux filesystem API")
+def test_linux_file_handling(tmp_path):
+    """Exercise raw filesystem bytes, a FIFO, a dangling symlink and Linux LF output."""
+    source = tmp_path / os.fsdecode(b"ligand-\xff")
+    source.write_bytes(_chain(3, 1).replace("\n", "\r\n").encode())
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    missing, ligand = structure.host_window([(fifo, None), (source, None)])
+    assert missing is None
+    _compare(ligand, source)
+    result = Result(ligand, [Pose(ligand.coords.copy(), -1, 0, 0, 0, 0)], {})
+    occupied = tmp_path / "link"
+    occupied.symlink_to("absent")
+    dest = tmp_path / os.fsdecode(b"pose-\xfe")
+    assert structure.host_save_many([(source, occupied, result), (source, dest, result)]) == [-1, 1]
+    assert occupied.is_symlink() and not occupied.exists()
+    ref = tmp_path / "ref"
+    result.write(ref)
+    assert dest.read_bytes() == ref.read_bytes()
+    assert b"\r" not in dest.read_bytes()
+    assert not list(tmp_path.glob(".shoal-*"))

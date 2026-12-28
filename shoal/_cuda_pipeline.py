@@ -10,17 +10,20 @@ from collections import deque
 from contextlib import ExitStack
 from copy import copy
 import ctypes
-import sys
 import time
 
 import numpy as np
 
+from ._cuda_host import supported_platform
 from .engine import (
     DockingSession, Pose, _Candidates, _SHAPES, _WIDTH, _ligand_arrays, _pack4, _random_states,
 )
 from .structure import Ligand
 
 
+# Shared with the CLI. Reseeding produces at most 48 + starts/2 + starts/16
+# poses, so both pilot budgets also fit the initial population allocation.
+_STREAM_BUDGETS = ((256, 60), (512, 60), (1024, 60), (2048, 60), (2048, 120))
 _MAX_POSES = 32768  # Total across jobs in a single relaxation launch.
 _MIB = 1 << 20
 _UPLOAD_BYTES = 4 * _MIB
@@ -30,8 +33,8 @@ _MAX_ROW_BYTES = 4 * (3 + 3 * _MAX_ATOMS)
 
 def _validate(session, search, seed, cap, streams):
     """Enforce the kernel layout and supported fixed budgets before any enqueue."""
-    if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8:
-        raise ValueError("CUDA streaming requires 64-bit Windows")
+    if not supported_platform():
+        raise ValueError("CUDA streaming requires Windows or Linux x86-64")
     if not (session._resident and session.scoring == "vina" and session._flex is None
             and session._scoring_label is None and session._rank_on_gpu
             and session.batched_select and session.sort_batches and session._gpu_seconds is None
@@ -39,9 +42,8 @@ def _validate(session, search, seed, cap, streams):
         raise ValueError("CUDA streaming requires ranked rigid Vina with warp reduction, "
                          "sorted batches, default weights and profiling disabled")
     refinement = search.rounds, search.finalists, search.refine_steps
-    budgets = ((512, 60), (2048, 60), (2048, 120))
     if (search.staged is not False or refinement != (3, 48, 54)
-            or (search.starts, search.steps) not in budgets):
+            or (search.starts, search.steps) not in _STREAM_BUDGETS):
         raise ValueError("Unsupported CUDA stream search budget")
     if not isinstance(seed, (int, np.integer)) or seed < 0:
         raise ValueError("CUDA streaming requires a nonnegative integer seed")

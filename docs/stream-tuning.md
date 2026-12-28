@@ -1,6 +1,6 @@
 # Tune CUDA streams against conventional workers
 
-With the optional Windows native build, run a pilot on an idle GPU using the
+With the optional Windows or Linux x86-64 native build, run a pilot on an idle GPU using the
 same receptor, ligand library and search settings as the production screen.
 For fixed rigid Vina screening at 512 starts and 60 steps, use
 
@@ -15,8 +15,8 @@ prefer a larger sample to reduce the impact of startup time.
 1. After warm-up, the tuner runs a conventional reference with
    `--workers 1 --batch 64 --streams 0`.
 2. It runs the requested worker and batch combinations with `--streams 0`
-   and adds `--workers 1 --batch 64` with each of `--streams 1` through
-   `--streams 4`. The reference counts once if it is already in the grid.
+   and tests one worker at batch caps of 16, 32 and 64 with each stream
+   count from one through four. The reference counts once if it is already in the grid.
 3. It repeats the two fastest successful configurations twice each and
    recommends the best median throughput across three trials. A conventional
    winner has an explicit `--streams 0`. Apply the printed flags to the

@@ -93,9 +93,9 @@ shoal --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config
 
 ### Try multiple CUDA streams in one process
 
-On **64-bit Windows**, a source checkout can also interleave independent batches in one CUDA context. The streams share receptor maps and keep separate search buffers. They can overlap transfers and computation while CPU threads read and write prepared PDBQT files. The number of streams is independent of the 32 threads that cooperate on each pose.
+On **Windows or Linux x86-64**, a source checkout can also interleave independent batches in one CUDA context. The streams share receptor maps and keep separate search buffers. They can overlap transfers and computation while CPU threads read and write prepared PDBQT files. The number of streams is independent of the 32 threads that cooperate on each pose.
 
-Install the [CUDA dependencies](#build-from-source) in an editable checkout with `python -m pip install -e ".[cuda]"`. With the MSVC x64 C++ build tools and Windows SDK installed, run the following from this repository. The helper builds a local host library. Prebuilt 0.1.4 executables do not contain this feature.
+Install the [CUDA dependencies](#build-from-source) in an editable checkout with `python -m pip install -e ".[cuda]"`. With g++ 11 or newer on Linux (see [Linux setup](docs/linux-streams.md)), or MSVC x64 and the Windows SDK on Windows, run the following from this repository. The helper builds a local host library. Prebuilt 0.1.4 executables do not contain this feature.
 
 ```sh
 python scripts/build_cuda_host.py
@@ -105,12 +105,12 @@ python -m shoal --backend cuda --warp-reduce --starts 512 --steps 60 --num-modes
 To [compare one to four streams against conventional workers](docs/stream-tuning.md) with the same inputs and verify the output poses and scores, run this optional pilot on an idle GPU.
 
 ```sh
-python -m shoal autotune --tune-streams --backend cuda --warp-reduce --starts 512 --steps 60 --num-modes 1 --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --sample-size 2048 --worker-counts 1 4 --batch-sizes 16 64 --report tuning.json
+python -m shoal autotune --tune-streams --backend cuda --warp-reduce --starts 512 --steps 60 --num-modes 1 --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --sample-size 2048 --worker-counts 1 2 4 --batch-sizes 16 32 64 --report tuning.json
 ```
 
-Apply the recommended settings to the full screen. Retune after changing the GPU, library, receptor, search budget or I/O environment. On machines without the optional native build, omit `--tune-streams` to compare workers and batch sizes. Nothing runs at installation time.
+The pilot compares 1–4 CUDA streams at batch caps of 16, 32 and 64 against conventional worker layouts. It times the two leading configurations twice more and recommends the fastest median. Apply the printed settings to the full screen. Retune after changing the GPU, library, receptor, search budget or I/O environment. On machines without the optional native build, omit `--tune-streams` to compare workers and batch sizes. Nothing runs at installation time.
 
-Streaming requires rigid default Vina scoring, warp reduction, fixed refinement, one output mode, the standard round and finalist counts, and batch caps from 2 to 64. Supported starts/steps are 512/60, 2048/60 and 2048/120. Omit `--streams` for flexible receptors, other scoring functions, staged refinement, more output modes or other platforms. Multiple independent processes remain available through the regular path.
+Streaming requires rigid default Vina scoring, warp reduction, fixed refinement, one output mode, the standard round and finalist counts, and batch caps from 2 to 64. Supported starts/steps are 256/60, 512/60, 1024/60, 2048/60 and 2048/120. Verify each budget against conventional output before production. Omit `--streams` for flexible receptors, other scoring functions, staged refinement, more output modes or other platforms. Multiple independent processes remain available through the regular path.
 
 ### Default settings and GPU workers
 
@@ -125,7 +125,7 @@ Streaming requires rigid default Vina scoring, warp reduction, fixed refinement,
 | `--num-modes` | 9 | Maximum number of poses written per ligand. |
 | `--seed` | 42 | Random seed for the pose search. |
 | `--workers` | 7 | Maximum concurrent Shoal processes on the selected GPU. |
-| `--streams` | 0 | Set 1–4 to opt into the Windows CUDA pipeline. It uses one worker and defaults to batch 64 unless specified. |
+| `--streams` | 0 | Set 1–4 to opt into the Windows or Linux x86-64 CUDA pipeline. It uses one worker and defaults to batch 64 unless specified. |
 | `--batch` | 16 | Maximum number of ligands grouped into one batch per worker. |
 
 Each worker receives a **disjoint** set of ligands and creates its own GPU context. Shoal starts at most one worker per full batch. Single-ligand runs stay in one process. Set `--workers 1` to use one GPU context. If a GPU has limited memory, try fewer workers or a smaller batch cap.

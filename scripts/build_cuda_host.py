@@ -1,13 +1,12 @@
-"""Build the optional Windows x64 host DLL for a Shoal source checkout.
+"""Build the optional CPU-only Shoal host library from this checkout.
 
-Run `python scripts/build_cuda_host.py` with the MSVC C++ build tools and a
-Windows SDK installed. The compiler is located via vswhere or an active x64
-developer prompt. No CUDA toolkit, GPU or Python development headers are used.
-The DLL and all intermediate files stay in the ignored native/build directory.
+Use GCC 11+ on Linux x86-64 or MSVC and the Windows SDK on Windows x64.
+No CUDA toolkit, GPU or Python development headers are needed.
 """
 
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -15,7 +14,7 @@ import sys
 
 NATIVE = Path(__file__).resolve().parents[1] / "native"
 BUILD = NATIVE / "build"
-DLL = BUILD / "shoal_cuda_host.dll"
+LIBRARY = BUILD / ("shoal_cuda_host.dll" if sys.platform == "win32" else "shoal_cuda_host.so")
 
 
 def compiler_environment():
@@ -43,22 +42,35 @@ def compiler_environment():
 
 
 def main():
-    """Compile the reader, geometry and exclusive writers into one private DLL."""
-    if sys.platform != "win32" or sys.maxsize <= 2**32:
-        raise SystemExit("This optional build requires 64-bit Windows Python.")
-    env = compiler_environment()
-    # CreateProcess searches the parent PATH before installing the child env.
-    path = next(value for key, value in env.items() if key.upper() == "PATH")
-    compiler = shutil.which("cl.exe", path=path)
-    if not compiler:
-        raise SystemExit("Could not find the x64 MSVC compiler.")
+    """Compile the reader, geometry and exclusive writers into one private library."""
+    if (sys.platform not in ("win32", "linux") or sys.maxsize <= 2**32
+            or platform.machine().lower() not in ("amd64", "x86_64")):
+        raise SystemExit("This optional build requires Windows or Linux x86-64 Python.")
     BUILD.mkdir(parents=True, exist_ok=True)
     sources = [NATIVE / name for name in ("geometry.cpp", "parse.cpp", "host.cpp", "bulk.cpp")]
-    subprocess.run([
-        compiler, "/nologo", "/O2", "/fp:precise", "/W4", "/LD", "/std:c++17", "/EHsc", "/MT",
-        *map(str, sources), "/link", f"/OUT:{DLL.name}",
-    ], cwd=BUILD, env=env, check=True)
-    print(DLL)
+    if sys.platform == "linux":
+        compiler = shutil.which(os.environ.get("CXX", "g++"))
+        if not compiler:
+            raise SystemExit("Install g++ 11 or newer, or set CXX to the compiler path.")
+        # Floating std::from_chars needs libstdc++ 11+. Keep separate rounding
+        # of products and sums at the topology and torsion cutoffs.
+        subprocess.run([
+            compiler, "-std=c++17", "-O2", "-fno-fast-math", "-ffp-contract=off",
+            "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra", "-shared", "-Wl,-z,defs",
+            *map(str, sources), "-o", LIBRARY.name,
+        ], cwd=BUILD, check=True)
+    else:
+        env = compiler_environment()
+        # CreateProcess searches the parent PATH before installing the child env.
+        path = next(value for key, value in env.items() if key.upper() == "PATH")
+        compiler = shutil.which("cl.exe", path=path)
+        if not compiler:
+            raise SystemExit("Could not find the x64 MSVC compiler.")
+        subprocess.run([
+            compiler, "/nologo", "/O2", "/fp:precise", "/W4", "/LD", "/std:c++17", "/EHsc", "/MT",
+            *map(str, sources), "/link", f"/OUT:{LIBRARY.name}",
+        ], cwd=BUILD, env=env, check=True)
+    print(LIBRARY)
 
 
 if __name__ == "__main__":

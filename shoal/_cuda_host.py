@@ -1,6 +1,6 @@
-"""Optional Windows I/O and topology for the rigid Vina CUDA stream path.
+"""Optional native I/O and topology for the rigid Vina CUDA stream path.
 
-The caller selects the fast path. Only an explicit host call probes the DLL,
+The caller selects the fast path. Only an explicit host call probes the library,
 which is built from this checkout with scripts/build_cuda_host.py. The Python
 parser and writer remain authoritative for unsupported inputs and outputs.
 """
@@ -9,6 +9,7 @@ import ctypes as ct
 from functools import lru_cache
 import os
 from pathlib import Path
+import platform
 import sys
 
 import numpy as np
@@ -19,7 +20,10 @@ from .structure import (
 )
 
 
-_DLL = Path(__file__).resolve().parents[1] / "native" / "build" / "shoal_cuda_host.dll"
+_WINDOWS = sys.platform == "win32"
+_PATH = ct.c_wchar_p if _WINDOWS else ct.c_char_p
+_DLL = (Path(__file__).resolve().parents[1] / "native" / "build" /
+        ("shoal_cuda_host.dll" if _WINDOWS else "shoal_cuda_host.so"))
 _WINDOW = 1024
 _STRIDE = 8192
 _MAX_BYTES = 65536
@@ -34,10 +38,16 @@ _RECORD = np.dtype([
 ], align=True)
 
 
+def supported_platform():
+    """Match the host build targets even when validating a direct pipeline call."""
+    return (sys.platform in ("win32", "linux") and ct.sizeof(ct.c_void_p) == 8
+            and platform.machine().lower() in ("amd64", "x86_64"))
+
+
 @lru_cache(maxsize=1)
 def _library():
-    """Load only the local versioned ABI, never a DLL found via PATH or cwd."""
-    if sys.platform != "win32" or ct.sizeof(ct.c_void_p) != 8 or not _DLL.is_file():
+    """Load only the local versioned ABI, never a library found via PATH or cwd."""
+    if not supported_platform() or not _DLL.is_file():
         return None
     try:
         lib = ct.CDLL(str(_DLL))
@@ -47,13 +57,13 @@ def _library():
             return None
         ptr = ct.c_void_p
         lib.read_window.argtypes = [
-            ct.c_int, ct.POINTER(ct.c_wchar_p), ptr, ct.c_int, ptr, ct.c_size_t, ptr, ptr, ptr,
+            ct.c_int, ct.POINTER(_PATH), ptr, ct.c_int, ptr, ct.c_size_t, ptr, ptr, ptr,
         ]
         lib.read_window.restype = ct.c_int
-        lib.emit_top.argtypes = [ct.c_wchar_p, ct.c_char_p, ct.c_int, ct.c_char_p, ptr, ct.c_int]
+        lib.emit_top.argtypes = [_PATH, ct.c_char_p, ct.c_int, ct.c_char_p, ptr, ct.c_int]
         lib.emit_top.restype = ct.c_int
         lib.emit_many.argtypes = [
-            ct.c_int, ct.POINTER(ct.c_wchar_p), ct.POINTER(ct.c_char_p), ct.POINTER(ct.c_int),
+            ct.c_int, ct.POINTER(_PATH), ct.POINTER(ct.c_char_p), ct.POINTER(ct.c_int),
             ct.POINTER(ct.c_char_p), ct.POINTER(ptr), ct.POINTER(ct.c_int), ct.POINTER(ct.c_int),
         ]
         lib.emit_many.restype = None
@@ -115,15 +125,21 @@ class _WindowLigand(Ligand):
 
 
 def _path(path):
-    """Decline paths that cannot be passed losslessly as Win32 wide strings."""
+    """Preserve wide Windows names and Linux filesystem bytes, including surrogate escapes."""
     value = os.fspath(path)
-    return value if isinstance(value, str) and "\0" not in value else None
+    if _WINDOWS:
+        return value if isinstance(value, str) and "\0" not in value else None
+    try:
+        encoded = os.fsencode(value)
+    except UnicodeEncodeError:
+        return None
+    return encoded if b"\0" not in encoded else None
 
 
 def _load(lib, chunk, stride):
     """Read a bounded group and compute each pivot with its original root length."""
     count = len(chunk)
-    paths = (ct.c_wchar_p * count)(*(_path(item[0]) for item in chunk))
+    paths = (_PATH * count)(*(_path(item[0]) for item in chunk))
     text = np.empty((count, stride), dtype=np.uint8)
     records = np.empty(count, dtype=_RECORD)
     if not lib.read_window(count, paths, text.ctypes.data, stride, records.ctypes.data,
@@ -210,8 +226,8 @@ def _output(result, path):
     name = _path(path)
     if name is None:
         return None
-    header = (f"MODEL {1:>8}\r\nREMARK VINA RESULT: {pose.affinity:9.3f} "
-              f"{pose.rmsd_lower:9.3f} {pose.rmsd_upper:9.3f}\r\n").encode("ascii")
+    header = (f"MODEL {1:>8}{os.linesep}REMARK VINA RESULT: {pose.affinity:9.3f} "
+              f"{pose.rmsd_lower:9.3f} {pose.rmsd_upper:9.3f}{os.linesep}").encode("ascii")
     return name, raw, header, coords
 
 
@@ -239,7 +255,7 @@ def host_save_many(block, metrics=None):
         names, raw, headers, arrays = zip(*entries)
         n = len(entries)
         codes = (ct.c_int * n)()
-        lib.emit_many(n, (ct.c_wchar_p * n)(*names), (ct.c_char_p * n)(*raw),
+        lib.emit_many(n, (_PATH * n)(*names), (ct.c_char_p * n)(*raw),
                       (ct.c_int * n)(*map(len, raw)), (ct.c_char_p * n)(*headers),
                       (ct.c_void_p * n)(*(a.ctypes.data for a in arrays)),
                       (ct.c_int * n)(*map(len, arrays)), codes)

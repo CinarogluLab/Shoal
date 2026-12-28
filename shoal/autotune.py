@@ -23,7 +23,7 @@ from .output import open_output
 
 
 _CONTROL = (1, 64, 0)  # workers, batch, streams
-_STREAM_TRIALS = [(*_CONTROL[:2], count) for count in range(1, 5)]
+_STREAM_TRIALS = [(1, batch, count) for batch in (16, 32, 64) for count in range(1, 5)]
 
 
 def add_options(parser):
@@ -36,8 +36,8 @@ def add_options(parser):
     group.add_argument("--batch-sizes", type=int, nargs="+", default=(8, 16, 32),
                        help="candidate ligands per batch (default: 8 16 32)")
     group.add_argument("--tune-streams", action="store_true",
-                       help="also test 1–4 streams with one worker and batch 64, checking scores "
-                            "and poses byte for byte (Windows native build, --backend cuda "
+                       help="also test 1–4 streams with one worker at batch caps 16, 32 and 64, checking scores "
+                            "and poses byte for byte (Windows or Linux x86-64 native build, --backend cuda "
                             "--warp-reduce --num-modes 1)")
     group.add_argument("--report", type=Path, help="optional path for a new JSON tuning report")
     parser.set_defaults(auto_stage=False, overwrite=False, quiet=True)

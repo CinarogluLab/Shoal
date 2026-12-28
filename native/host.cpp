@@ -1,7 +1,16 @@
-// Windows-only host path. Input and topology construction run outside the
-// Python interpreter lock. Unsupported records go to the original parser.
+// Input and topology construction run outside the Python interpreter lock.
+// Unsupported records go to the original parser.
+#ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "host.h"
 
@@ -17,8 +26,9 @@ PUBLIC size_t shoal_host_v1() noexcept {
 
 // Read one whole, regular, bounded ASCII file. A short read must never be
 // mistaken for a valid PDBQT prefix ending at TORSDOF.
-static int fast_read(const wchar_t* name, char* buf, int limit) {
+static int fast_read(const PathChar* name, char* buf, int limit) {
     if (!name) return 0;
+#ifdef _WIN32
     HANDLE h = CreateFileW(name, GENERIC_READ, FILE_SHARE_READ, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return 0;
@@ -29,18 +39,42 @@ static int fast_read(const wchar_t* name, char* buf, int limit) {
         && ReadFile(h, buf, static_cast<DWORD>(size.QuadPart), &n, nullptr)
         && n == size.QuadPart;
     if (!CloseHandle(h) || !ok) return 0;
-    for (DWORD i = 0; i < n; ++i) {
+#else
+    // O_NONBLOCK avoids waiting for a writer when a path names a FIFO.
+    int fd;
+    do {
+        fd = open(name, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return 0;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size >= limit) {
+        close(fd);
+        return 0;
+    }
+    int n = 0;
+    // Read up to one byte beyond the expected end. Reject growth and short reads.
+    while (n <= st.st_size) {
+        const ssize_t got = read(fd, buf + n, st.st_size + 1 - n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) { close(fd); return 0; }
+        if (!got) break;
+        n += static_cast<int>(got);
+    }
+    if (close(fd) != 0 || n != st.st_size) return 0;
+#endif
+    const int length = static_cast<int>(n);
+    for (int i = 0; i < length; ++i) {
         const unsigned char c = buf[i];
         if (c >= 127 || (c < 32 && c != '\n' && c != '\r' && c != '\t')) return 0;
-        if (c == '\r' && (i + 1 == n || buf[i + 1] != '\n')) return 0;
+        if (c == '\r' && (i + 1 == length || buf[i + 1] != '\n')) return 0;
     }
-    return static_cast<int>(n);
+    return length;
 }
 
 // Packed scratch is owned by Python and bounded by the producer's window.
 // symbols covers every pair of ASCII characters. radii and tags have one
 // entry per possible byte code. Only publish a length after full validation.
-PUBLIC int read_window(int jobs, const wchar_t** names, char* text, int stride,
+PUBLIC int read_window(int jobs, const PathChar** names, char* text, int stride,
                        Record* data, size_t step, const uint8_t* symbols,
                        const double* radii, const int* tags) noexcept {
     if (jobs < 0 || jobs > max_jobs || stride <= 0 || stride > max_bytes
@@ -71,10 +105,11 @@ static bool fixed8(std::string& out, float value) {
     return true;
 }
 
+#ifdef _WIN32
 // Exclusive creation. Never replace an existing output. On a short write,
 // mark this handle for deletion before closing it to avoid unlinking a file
 // created by another writer under the same name.
-static int write_new(const wchar_t* name, const std::string& out) {
+static int write_new(const PathChar* name, const std::string& out) {
     HANDLE h = CreateFileW(name, GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr,
                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return -1;
@@ -88,14 +123,59 @@ static int write_new(const wchar_t* name, const std::string& out) {
     return CloseHandle(h) && ok ? 1 : -2;
 }
 
+#else
+// Publish only a completed file. A failed write never exposes a partial pose
+// or removes another writer's destination. Creation honors the process umask.
+static int write_new(const char* name, const std::string& out) {
+    static std::atomic<unsigned long long> serial{0};
+    const std::string path(name);
+    const auto prefix = path.substr(0, path.rfind('/') + 1)
+        + ".shoal-" + std::to_string(getpid()) + "-";
+    std::string tmp;
+    int fd;
+    do {
+        tmp = prefix + std::to_string(serial.fetch_add(1, std::memory_order_relaxed));
+        if (tmp == path) continue;
+        do {
+            fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return -1;
+    } while (true);
+
+    size_t done = 0;
+    while (done < out.size()) {
+        const ssize_t n = write(fd, out.data() + done, out.size() - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += static_cast<size_t>(n);
+    }
+    int status = -2;
+    if (close(fd) == 0 && done == out.size()) {
+        if (renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, name, RENAME_NOREPLACE) == 0)
+            return 1;
+        status = -1;
+        // Older filesystems may lack RENAME_NOREPLACE. link is also exclusive.
+        if ((errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP)
+            && link(tmp.c_str(), name) == 0) status = 1;
+    }
+    unlink(tmp.c_str());
+    return status;
+}
+#endif
+
 // Status 0 requests Python fallback before a file has been opened. A negative
 // status is a file error and must not cause a second write attempt.
-PUBLIC int emit_top(const wchar_t* name, const char* raw, int length, const char* header,
+PUBLIC int emit_top(const PathChar* name, const char* raw, int length, const char* header,
                     const float* coords, int atoms) noexcept {
     if (!name || !raw || !header || !coords || atoms < 1 || atoms > max_atoms
         || length < 1 || length >= max_bytes) return 0;
     try {
+#ifdef _WIN32
         const auto header_size = strnlen_s(header, 2048);
+#else
+        const auto header_size = strnlen(header, 2048);
+#endif
         if (header_size == 2048) return 0;
         std::string out;
         out.reserve(length + header_size + 256);
@@ -115,10 +195,10 @@ PUBLIC int emit_top(const wchar_t* name, const char* raw, int length, const char
             } else {
                 out.append(s.data(), s.size());
             }
-            out.append("\r\n");
+            out.append(newline);
         }
         if (a != atoms) return 0;
-        out.append("ENDMDL\r\n");
+        out.append("ENDMDL").append(newline);
         return write_new(name, out);
     } catch (...) {
         // Do not propagate allocation failures across the C ABI.

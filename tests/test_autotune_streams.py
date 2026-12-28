@@ -86,14 +86,15 @@ def pilot(tmp_path, monkeypatch):
     return run
 
 
-@pytest.mark.parametrize("winner", [(1, 64, 3), (2, 32, 0)])
+@pytest.mark.parametrize("winner", [(1, 16, 3), (1, 32, 2), (1, 64, 3), (2, 32, 0)])
 def test_stream_sweep_keeps_controls_and_verifies_repeats(pilot, capsys, winner):
     """Use one full sample for all candidates, including both possible scheduling paths."""
     pilot.fastest = winner
     assert cli.main(pilot.args) == 0
     assert next(iter(pilot.calls)) == CONTROL
-    assert set(pilot.calls) == {(1, 32, 0), (2, 32, 0)} | {(1, 64, n) for n in range(5)}
-    assert pilot.calls[winner] == 3 and len(pilot.samples) == 11
+    streams = {(1, cap, n) for cap in (16, 32, 64) for n in range(1, 5)}
+    assert set(pilot.calls) == {(1, 32, 0), (2, 32, 0), CONTROL} | streams
+    assert pilot.calls[winner] == 3 and len(pilot.samples) == 19
     assert all(jobs == pilot.samples[0] and len(jobs) == 65 for jobs in pilot.samples)
     assert not pilot.samples[0][0][1].parent.exists()
     report = json.loads(pilot.report.read_bytes())
@@ -103,7 +104,7 @@ def test_stream_sweep_keeps_controls_and_verifies_repeats(pilot, capsys, winner)
     }
     assert report["verification"]["reference"] == {"workers": 1, "batch": 64, "streams": 0}
     assert report["verification"]["poses_per_trial"] == 65
-    assert report["verification"]["compared_trials"] == 10
+    assert report["verification"]["compared_trials"] == 18
     assert {(row["workers"], row["batch"], row["streams"]): len(row["wall_seconds"])
             for row in report["trials"]} == pilot.calls
     flags = (f"--workers {workers} --batch {batch} --streams {streams} --backend cuda --warp-reduce "

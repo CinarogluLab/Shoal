@@ -4,7 +4,6 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import csv
-import sys
 
 from . import cli
 from .output import open_output
@@ -13,8 +12,8 @@ from .structure import host_available, host_save_many, host_window
 
 def check_host():
     """Give actionable errors before creating a destination or allocating GPU buffers."""
-    if sys.platform != "win32" or not host_available():
-        raise ValueError("CUDA streaming needs 64-bit Windows and the optional native library. "
+    if not host_available():
+        raise ValueError("CUDA streaming needs Windows or Linux x86-64 and the optional native library. "
                          "Build it with python scripts/build_cuda_host.py or omit --streams.")
 
 
