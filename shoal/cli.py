@@ -17,6 +17,7 @@ from . import _MAX_STREAMS, __version__
 from .autogrid import AutoGrid
 from .engine import SCORING_FUNCTIONS, DockingSession, Search, _device, devices
 from .gnina import GninaRescorer
+from .ligand_index import directory_ligands
 from .output import open_output
 
 
@@ -111,7 +112,8 @@ def _parser(*, tuning=False):
     receptor.add_argument("--maps", type=Path, help="AutoGrid map prefix for AutoDock4")
     inputs.add_argument("--flex", type=Path, help="flexible side-chain PDBQT paired with --receptor or --maps")
     inputs.add_argument("--ligand", type=Path, nargs="+", help="one or more prepared PDBQT paths")
-    inputs.add_argument("--ligand-dir", type=Path, help="directory of prepared *.pdbqt ligands")
+    inputs.add_argument("--ligand-dir", type=Path,
+                        help="directory of prepared *.pdbqt ligands (automatically indexed and refreshed)")
     inputs.add_argument("--ligand-index", type=Path,
                         help="one ligand PDBQT path per line, relative to the index directory or absolute")
     inputs.add_argument("--config", type=Path, help="Vina-style box file with center_* and size_*")
@@ -414,12 +416,7 @@ def _ligand_paths(args):
     """Collect ligand paths in the order used for docking or tuning."""
     ligands = list(args.ligand or [])
     if args.ligand_dir is not None:
-        if not args.ligand_dir.is_dir():
-            raise ValueError(f"Ligand directory does not exist or is not a directory: {args.ligand_dir}")
-        discovered = sorted(path for path in args.ligand_dir.glob("*.pdbqt") if path.is_file())
-        if not discovered:
-            raise ValueError(f"No PDBQT ligands in {args.ligand_dir}")
-        ligands.extend(discovered)
+        ligands.extend(directory_ligands(args.ligand_dir))
     if args.ligand_index is not None:
         ligands.extend(read_index(args.ligand_index))
     if not ligands:
@@ -459,9 +456,12 @@ def _plan_outputs(args, gnina, prefetch=None):
                           if path is not None)]
     if gnina is not None:
         inputs.extend((gnina.receptor, Path(gnina.executable)))
-    # Preserve all source paths for collision checks, even when the scan succeeds.
-    scan = prefetch is not None and _in_one_directory(ligands)
-    for path in inputs[len(ligands):] if scan else inputs:
+    # A directory listing already checked every file. Mixed and explicit inputs
+    # still need validation. Retain all paths for output collision checks below.
+    checked = args.ligand_dir is not None and not args.ligand and args.ligand_index is None
+    if not checked and prefetch is not None:
+        checked = _in_one_directory(ligands)
+    for path in inputs[len(ligands):] if checked else inputs:
         if not path.is_file():
             raise ValueError(f"Input file does not exist or is not a file: {path}")
     if args.maps is not None:
@@ -477,7 +477,8 @@ def _plan_outputs(args, gnina, prefetch=None):
              for source in ligands]
     if args.ligand_dir is not None:
         scanned = args.ligand_dir.resolve()
-        if any(path.parent.resolve() == scanned for path in poses):
+        # All library poses share out_dir, or --out selects a single file.
+        if poses[0].parent.resolve() == scanned:
             raise ValueError("Choose a pose output directory separate from --ligand-dir")
 
     summary = args.summary
