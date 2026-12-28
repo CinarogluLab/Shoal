@@ -1,6 +1,6 @@
 """Numerical and input-validation tests for the supported empirical scorers."""
 
-from math import exp
+from math import cos, exp, log, pi
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 
 from shoal.autogrid import AutoGrid, MAP_TYPES
+from shoal.carbohydrate import evaluate_chi, perceive_glycotorch, perceive_vinacarb
 from shoal.engine import DockingSession, Search, devices
 
 
@@ -133,3 +134,111 @@ class GPUScoringTests(unittest.TestCase):
                     state = np.array([[4.5, 0, 0, 0, 0, 0, 1]], dtype=np.float32)
                     candidates = session._relax(state, prepared, session._ligand_buffers(prepared), 0, 0)
                     self.assertAlmostEqual(float(candidates.scores[0, 0]), energy, places=6)
+
+    def test_mvina_and_vinardo_smina(self):
+        """Check mvina weights/rotor norm and vinardo_smina aromatic C / SA typing."""
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            receptor, ligand = directory / "receptor.pdbqt", directory / "ligand.pdbqt"
+            receptor.write_text(_carbon(0, kind="A"), encoding="ascii")
+            ligand.write_text("ROOT\n" + _carbon(4.5, kind="SA") + "ENDROOT\nTORSDOF 0\n",
+                              encoding="ascii")
+            box = ((2.5, 0, 0), (10, 10, 10))
+            mvina = DockingSession(receptor, *box, scoring="mvina")
+            d_mv = 4.5 - 1.9 - 2.0
+            expected_mv = -0.049811 * exp(-4 * d_mv**2) - 0.007218 * exp(-0.25 * (d_mv - 3.0)**2)
+            self.assertAlmostEqual(mvina.score_input(ligand), expected_mv, places=6)
+
+            vs = DockingSession(receptor, *box, scoring="vinardo_smina")
+            d_vs = 4.5 - 1.9 - 2.0  # aromatic A = 1.9, SA = 2.0, both hydrophobic
+            expected_vs = -0.045 * exp(-1.5625 * d_vs**2) - 0.035 * (2.5 - d_vs) / 2.5
+            self.assertAlmostEqual(vs.score_input(ligand), expected_vs, places=6)
+
+    def test_lin_f9_long_range_sa_and_metal(self):
+        """Check Lin_F9 8-12 A Gauss shell, SA acceptor, and Zn metal bond / radius."""
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            receptor, ligand = directory / "receptor.pdbqt", directory / "ligand.pdbqt"
+            # 1. Long-range 8-12 A shell: only Gauss_61 and Gauss_62 are active at r = 9.5 A.
+            receptor.write_text(_carbon(0, kind="C"), encoding="ascii")
+            ligand.write_text("ROOT\n" + _carbon(9.5, kind="C") + "ENDROOT\nTORSDOF 0\n",
+                              encoding="ascii")
+            box = ((5.0, 0, 0), (12, 12, 12))
+            sess = DockingSession(receptor, *box, scoring="lin_f9")
+            d = 9.5 - 3.8
+            expected_far = (-0.000896 * exp(-4 * (d - 2.5)**2)
+                            - 0.006915 * exp(-4 * (d - 5.0)**2))
+            self.assertAlmostEqual(sess.score_input(ligand), expected_far, places=6)
+
+            # 2. Zn (radius 3.2, non-donor) + N (radius 1.8, polar) at r = 2.5 A (d = -2.5 A).
+            rec_zn = directory / "rec_zn.pdbqt"
+            lig_n = directory / "lig_n.pdbqt"
+            rec_zn.write_text(_carbon(0, kind="Zn"), encoding="ascii")
+            lig_n.write_text("ROOT\n" + _carbon(2.5, kind="N") + "ENDROOT\nTORSDOF 0\n",
+                             encoding="ascii")
+            sess_zn = DockingSession(rec_zn, (1.5, 0, 0), (10, 10, 10), scoring="lin_f9")
+            d_zn = 2.5 - (3.2 + 1.8)
+            expected_zn = (
+                -0.032879 * exp(-4 * d_zn**2)
+                - 0.000896 * exp(-4 * (d_zn - 2.5)**2)
+                - 0.006915 * exp(-4 * (d_zn - 5.0)**2)
+                + 0.244318 * d_zn**2
+                - 3.356 * (-1.3 - d_zn) / 1.4
+            )
+            self.assertAlmostEqual(sess_zn.score_input(lig_n), expected_zn, places=5)
+
+    def test_xbsh_directional_terms_and_split(self):
+        """Check VinaXB, VinaSH, and VinaXBSH analytical energies and additivity."""
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            receptor, ligand = directory / "receptor.pdbqt", directory / "ligand.pdbqt"
+            # Receptor OA acceptor at x = 3.2 A.
+            receptor.write_text(_carbon(3.2, kind="OA"), encoding="ascii")
+            # Ligand: C at x = -1.75, Cl at x = 0.0 (collinear C-Cl...OA, theta = 180 deg, r = 3.2 A).
+            c_atom = f"ATOM      1  C   UNL     1      -1.750   0.000   0.000  1.00  0.00     0.000 C \n"
+            cl_atom = f"ATOM      2  Cl  UNL     1       0.000   0.000   0.000  1.00  0.00     0.000 Cl\n"
+            ligand.write_text(f"ROOT\n{c_atom}{cl_atom}ENDROOT\nTORSDOF 0\n", encoding="ascii")
+            box = ((1.0, 0, 0), (10, 10, 10))
+            e_vina = DockingSession(receptor, *box, scoring="vina").score_input(ligand)
+            e_xb = DockingSession(receptor, *box, scoring="vina_xb").score_input(ligand)
+            e_sh = DockingSession(receptor, *box, scoring="vinaSH").score_input(ligand)
+            e_xbsh = DockingSession(receptor, *box, scoring="vina_xbsh").score_input(ligand)
+            # Cl radius 1.8 + OA radius 1.7 = 3.5 -> d = -0.3 < good (-0.25) => D = 1, f(180) = 1.
+            self.assertAlmostEqual(e_xb - e_vina, -0.265, places=5)
+            self.assertAlmostEqual(e_sh - e_vina, 0.0, places=6)
+            self.assertAlmostEqual(e_xbsh, e_xb, places=6)
+
+            # Verify single vs batch docking parity on vina_xbsh.
+            sess = DockingSession(receptor, *box, scoring="vina_xbsh")
+            search = Search(starts=32, steps=3, rounds=0, finalists=8, refine_steps=3)
+            r1 = sess.dock(ligand, seed=42, num_modes=1, search=search)
+            r2 = sess.dock_many([ligand, ligand], seed=42, num_modes=1, search=search)
+            self.assertAlmostEqual(r1.poses[0].affinity, r2[0].poses[0].affinity, places=6)
+
+    def test_carbohydrate_scorers_non_glycan_and_cuda_parity(self):
+        """Check vina_carb and glycotorch reduce to vina on non-glycans and match CUDA."""
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            receptor, ligand = directory / "receptor.pdbqt", directory / "ligand.pdbqt"
+            receptor.write_text(_carbon(0, kind="C"), encoding="ascii")
+            ligand.write_text("ROOT\n" + _carbon(4.5, kind="C") + "ENDROOT\nTORSDOF 0\n",
+                              encoding="ascii")
+            box = ((2.5, 0, 0), (10, 10, 10))
+            base = DockingSession(receptor, *box, scoring="vina").score_input(ligand)
+            for name in ("vina_carb", "glycotorch"):
+                sess = DockingSession(receptor, *box, scoring=name)
+                prep = sess.prepare_ligand(ligand)
+                self.assertEqual(len(prep.chi.terms), 0)
+                self.assertEqual(evaluate_chi(prep.coords, prep.chi), 0.0)
+                self.assertAlmostEqual(sess.score_input(prep), base, places=6)
+            try:
+                cuda_devs = devices("cuda")
+            except RuntimeError:
+                cuda_devs = []
+            if cuda_devs:
+                for name in ("mvina", "vinardo_smina", "lin_f9", "vina_xb", "vinaSH",
+                             "vina_xbsh", "vina_carb", "glycotorch"):
+                    with self.subTest(cuda_scoring=name):
+                        ocl = DockingSession(receptor, *box, scoring=name, backend="opencl").score_input(ligand)
+                        cu = DockingSession(receptor, *box, scoring=name, backend="cuda").score_input(ligand)
+                        self.assertAlmostEqual(ocl, cu, places=5)
