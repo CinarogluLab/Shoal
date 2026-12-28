@@ -3,6 +3,8 @@
 import os
 import sys
 
+from . import _MAX_STREAMS
+
 
 def _prime_cuda(held):
     """Retain the sole visible primary context until the command has opened its session."""
@@ -35,7 +37,7 @@ def main(argv=None):
     held = []
     if (sys.platform in ("win32", "linux") and "--backend" in args and "cuda" in args
             and "--streams" in args and args.index("--streams") + 1 < len(args)
-            and args[args.index("--streams") + 1] in {"1", "2", "3", "4"}
+            and args[args.index("--streams") + 1] in {str(i) for i in range(1, _MAX_STREAMS + 1)}
             and not {"--help", "-h", "--version", "--list-devices"}.intersection(args)):
         import threading
 

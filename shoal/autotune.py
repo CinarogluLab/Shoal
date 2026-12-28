@@ -1,6 +1,6 @@
 """Measure the batch settings of an explicitly requested ligand-screen pilot."""
 
-from argparse import Namespace
+from argparse import BooleanOptionalAction, Namespace
 from contextlib import contextmanager, nullcontext
 import csv
 from functools import partial
@@ -16,14 +16,16 @@ from time import perf_counter
 
 import pyopencl as cl
 
-from . import __version__, cli
+from . import _MAX_STREAMS, __version__, cli
 from .cli import _SCORE_COLUMNS, _dispatch, _ligand_paths, _log, _worker_shards
 from .engine import _device
 from .output import open_output
 
 
 _CONTROL = (1, 64, 0)  # workers, batch, streams
-_STREAM_TRIALS = [(1, batch, count) for batch in (16, 32, 64) for count in range(1, 5)]
+_STREAM_BATCHES = (16, 32, 64)
+_WORKER_BATCHES = (8, 16, 32)
+_WORKER_COUNTS = (1, 4, 7, 10, 12)
 
 
 def add_options(parser):
@@ -31,14 +33,16 @@ def add_options(parser):
     group = parser.add_argument_group("Batch calibration")
     group.add_argument("--sample-size", type=int, default=1024,
                        help="maximum ligands sampled per trial (default: %(default)s)")
-    group.add_argument("--worker-counts", type=int, nargs="+", default=(1, 4, 7, 10, 12),
-                       help="candidate concurrent process counts (default: 1 4 7 10 12)")
-    group.add_argument("--batch-sizes", type=int, nargs="+", default=(8, 16, 32),
-                       help="candidate ligands per batch (default: 8 16 32)")
-    group.add_argument("--tune-streams", action="store_true",
-                       help="also test 1–4 streams with one worker at batch caps 16, 32 and 64, checking scores "
-                            "and poses byte for byte (Windows or Linux x86-64 native build, --backend cuda "
-                            "--warp-reduce --num-modes 1)")
+    group.add_argument("--tune-streams", action=BooleanOptionalAction,
+                       help="require CUDA stream tuning or disable it (default: automatic for eligible "
+                            "CUDA screens with --warp-reduce --num-modes 1 and the native host library)")
+    group.add_argument("--stream-counts", type=int, nargs="+", choices=range(1, _MAX_STREAMS + 1),
+                       help=f"require stream tuning and choose counts to test (default: 1–{_MAX_STREAMS})")
+    group.add_argument("--worker-counts", type=int, nargs="+",
+                       help="also compare these conventional process counts during stream tuning, "
+                            "or set the worker grid for other screens (default there: 1 4 7 10 12)")
+    group.add_argument("--batch-sizes", type=int, nargs="+",
+                       help="ligands per batch (default: 16 32 64 for streams, 8 16 32 otherwise)")
     group.add_argument("--report", type=Path, help="optional path for a new JSON tuning report")
     parser.set_defaults(auto_stage=False, overwrite=False, quiet=True)
 
@@ -158,29 +162,62 @@ def _report(args, search, gpu, sample_size, winner, measurements):
         stream.write("\n")
 
 
+def _use_streams(args, count):
+    """Share the docking preflight. Only automatic selection can fall back to workers."""
+    if args.tune_streams is False and args.stream_counts:
+        raise ValueError("--stream-counts conflicts with --no-tune-streams")
+    required = args.tune_streams or args.stream_counts
+    if args.tune_streams is False or (not required and args.backend != "cuda"):
+        return False
+    try:
+        cli._stream_requirements(_trial_args(args, 1, _CONTROL[1], 1))
+        if count < _CONTROL[1]:
+            raise ValueError("--tune-streams needs at least 64 distinct ligands to fill the control batch")
+        if any(not 2 <= cap <= 64 for cap in args.batch_sizes or ()):
+            raise ValueError("Stream tuning needs --batch-sizes between 2 and 64")
+    except ValueError as exc:
+        if required:
+            raise
+        _log(f"Tuning conventional workers instead of streams. {exc}")
+        return False
+    return True
+
+
+def _candidates(args, count):
+    """Only measure layouts with enough ligands to fill each worker or stream once."""
+    if not args.tune_streams:
+        workers = sorted(set(args.worker_counts or _WORKER_COUNTS))
+        batches = sorted(set(args.batch_sizes or _WORKER_BATCHES))
+        return [(n, cap) for n, cap in product(workers, batches) if n * cap <= count]
+
+    batches = sorted(set(args.batch_sizes or _STREAM_BATCHES))
+    streams = sorted(set(args.stream_counts or range(1, _MAX_STREAMS + 1)))
+    candidates = [(1, cap, n) for cap, n in product(batches, streams) if cap * n <= count]
+    if not candidates:
+        raise ValueError("Increase --sample-size or reduce the stream count or batch size to fill every stream")
+    if len(candidates) < len(batches) * len(streams):
+        _log(f"Skipping layouts too large for this sample. Use at least {max(batches) * max(streams)} "
+             "distinct ligands to fill the entire stream grid.")
+    for n, cap in product(sorted(set(args.worker_counts or ())), batches):
+        if n * cap <= count and (n, cap, 0) != _CONTROL:
+            candidates.append((n, cap, 0))
+    return candidates
+
+
 def tune(args, center, size, search, num_modes, gnina):
     """Test a grid of scheduling settings and confirm the two fastest candidates."""
-    if args.sample_size < 2 or any(value < 1 for value in (*args.worker_counts, *args.batch_sizes)):
+    grids = (args.worker_counts or (), args.batch_sizes or ())
+    if args.sample_size < 2 or any(value < 1 for grid in grids for value in grid):
         raise ValueError("Use at least two sampled ligands and positive worker counts and batch sizes")
     if args.report and (args.report.exists() or args.report.is_symlink()):
         raise ValueError(f"Tuning report already exists: {args.report}")
     if args.report and not args.report.parent.is_dir():
         raise ValueError(f"Tuning report directory does not exist: {args.report.parent}")
-    if args.tune_streams:
-        cli._stream_requirements(_trial_args(args, *_STREAM_TRIALS[-1]))
 
     ligands = _ligand_paths(args)
     count = min(args.sample_size, len(ligands))
-    candidates = [
-        (workers, batch)
-        for workers, batch in product(sorted(set(args.worker_counts)), sorted(set(args.batch_sizes)))
-        if workers * batch <= count
-    ]
-    if args.tune_streams:
-        if count < _CONTROL[1]:
-            raise ValueError("--tune-streams needs at least 64 distinct ligands to fill a batch")
-        candidates = [(*key, 0) for key in candidates if key != _CONTROL[:2]]
-        candidates.extend(_STREAM_TRIALS)
+    args.tune_streams = _use_streams(args, count)
+    candidates = _candidates(args, count)
     if count < 2 or not candidates:
         raise ValueError("Supply a sample large enough for the candidates, or use smaller worker counts and batches")
     rng = Random(args.seed)
@@ -194,9 +231,15 @@ def tune(args, center, size, search, num_modes, gnina):
     gpu = _device(args.device, args.backend)
     _log(f"Tuning {gpu.name} ({args.backend}) with {count} ligands, "
          f"{search.starts} starts, {search.steps} steps")
+    if args.tune_streams:
+        _log("Checking CUDA streams in one process against a conventional one-worker reference. "
+             "Each successful trial must match its scores and poses byte for byte.")
+    # The streaming kernels have their own compilation cache. Warm both paths
+    # before timing so the first random stream count does not pay for compilation.
     warmup = sample[:8]
-    if _trial(args, center, size, warmup, search, num_modes, gnina, 1, len(warmup)) is None:
-        raise ValueError("Calibration warm-up failed. Check the input files and GPU output above")
+    for streams in ((0, 1) if args.tune_streams else (0,)):
+        if _trial(args, center, size, warmup, search, num_modes, gnina, 1, len(warmup), streams) is None:
+            raise ValueError("Calibration warm-up failed. Check the input files and GPU output above")
 
     rng.shuffle(candidates)
     if args.tune_streams:
@@ -228,7 +271,9 @@ def _sweep(candidates, trial, count):
         if elapsed is not None:
             _log(f"{_label(*key)}: {count / elapsed:.2f} ligands/s")
 
-    if _CONTROL in measurements and all(measurements[key][0] is None for key in _STREAM_TRIALS):
+    if _CONTROL in measurements and not any(
+        key[2] and times[0] is not None for key, times in measurements.items()
+    ):
         raise ValueError("All CUDA stream trials failed. Check the optional native build and GPU output")
 
     successful = sorted((key for key in measurements if measurements[key][0] is not None),

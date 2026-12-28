@@ -14,6 +14,7 @@ import time
 
 import numpy as np
 
+from . import _MAX_STREAMS
 from ._cuda_host import supported_platform
 from .engine import (
     DockingSession, Pose, _Candidates, _SHAPES, _WIDTH, _ligand_arrays, _pack4, _random_states,
@@ -48,8 +49,8 @@ def _validate(session, search, seed, cap, streams):
     if not isinstance(seed, (int, np.integer)) or seed < 0:
         raise ValueError("CUDA streaming requires a nonnegative integer seed")
     if not (isinstance(cap, int) and 1 <= cap <= 64 and
-            isinstance(streams, int) and 1 <= streams <= 8):
-        raise ValueError("CUDA streaming requires a batch cap of 1-64 and 1-8 streams")
+            isinstance(streams, int) and 1 <= streams <= _MAX_STREAMS):
+        raise ValueError(f"CUDA streaming requires a batch cap of 1-64 and 1-{_MAX_STREAMS} streams")
 
 
 def _memory_budget(session, search, cap, streams):

@@ -85,7 +85,10 @@ def test_stream_defaults_are_local(monkeypatch):
     monkeypatch.setattr(runner, "screen", capture)
     assert cli.main([*COMMON, "--streams", "3"]) == 0
     assert cli.main([*COMMON, "--batch=8", "--streams", "1"]) == 0
-    assert seen == [(1, 64, 3), (1, 8, 1)]
+    assert cli.main([*COMMON, "--streams=8"]) == 0
+    assert seen == [(1, 64, 3), (1, 8, 1), (1, 64, 8)]
+    with pytest.raises(SystemExit):
+        cli.main([*COMMON, "--streams", "9"])
 
 
 @pytest.mark.parametrize("invalid", [
@@ -109,21 +112,21 @@ def test_stream_outputs_match_reference(tmp_path, starts, steps):
         pytest.skip("Needs the optional native host library and a CUDA GPU")
     ligands = tmp_path / "ligands"
     ligands.mkdir()
-    for i in range(17):
+    for i in range(33):
         shutil.copyfile(EXAMPLE / "ligand.pdbqt", ligands / f"lig{i}.pdbqt")
     scores = []
     files = []
     # Reuse the same destination names so complete CSV bytes are comparable.
     folder = tmp_path / "out"
-    for streams in (0, 1, 3):
+    for streams in (0, 1, 3, 8):
         assert cli.main([*COMMON, "--ligand-dir", str(ligands), "--out-dir", str(folder),
                          "--workers", "1", "--batch", "4", "--streams", str(streams),
                          "--starts", str(starts), "--steps", str(steps)]) == 0
         with (folder / "scores.csv").open(encoding="utf8", newline="") as stream:
             entries = list(csv.DictReader(stream))
-        assert len(entries) == 17 and all(x["status"] == "ok" for x in entries)
+        assert len(entries) == 33 and all(x["status"] == "ok" for x in entries)
         scores.append((folder / "scores.csv").read_bytes())
         files.append({p.name: p.read_bytes() for p in folder.glob("*.pdbqt")})
         folder.rename(tmp_path / f"out{streams}")
-    assert len(files[0]) == 17 and files[0] == files[1] == files[2]
-    assert scores[0] == scores[1] == scores[2]
+    assert len(files[0]) == 33 and all(group == files[0] for group in files[1:])
+    assert all(csv_bytes == scores[0] for csv_bytes in scores[1:])

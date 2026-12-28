@@ -13,7 +13,7 @@ import threading
 
 import pyopencl as cl
 
-from . import __version__
+from . import _MAX_STREAMS, __version__
 from .autogrid import AutoGrid
 from .engine import SCORING_FUNCTIONS, DockingSession, Search, _device, devices
 from .gnina import GninaRescorer
@@ -97,7 +97,8 @@ def _drain(pending, failures, *, overwrite=True, outcomes=None, quiet=False):
 
 def _parser(*, tuning=False):
     """Define CLI options and source the search defaults from Search."""
-    description = ("Measure GPU batch throughput on a sample of prepared PDBQT ligands."
+    description = ("Tune streams and batch size in one process for supported CUDA screens, "
+                   "or tune worker processes and batch size for other jobs."
                    if tuning else "Dock prepared PDBQT ligands on an OpenCL or CUDA GPU.")
     parser = argparse.ArgumentParser(
         prog="shoal autotune" if tuning else None, description=description,
@@ -164,8 +165,8 @@ def _parser(*, tuning=False):
                      help="GPU compute backend (CUDA is experimental)")
     if not tuning:
         gpu.add_argument("--list-devices", action="store_true", help="list GPUs for the selected backend and exit")
-        gpu.add_argument("--streams", type=int, choices=range(5), default=0,
-                         help="CUDA batch streams in one process (1–4, Windows or Linux x86-64 native build, "
+        gpu.add_argument("--streams", type=int, choices=range(_MAX_STREAMS + 1), default=0,
+                         help=f"CUDA batch streams in one process (1–{_MAX_STREAMS}, Windows or Linux x86-64 native build, "
                               "fixed rigid top-1 Vina). 0 uses the conventional worker path.")
         gpu.add_argument("--batch", type=int, default=16, help="ligands per worker's GPU batch (default: %(default)s)")
         gpu.add_argument("--workers", type=int, default=7,

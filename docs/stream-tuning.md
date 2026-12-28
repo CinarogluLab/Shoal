@@ -1,36 +1,68 @@
-# Tune CUDA streams against conventional workers
+# Tune CUDA streams on one GPU
 
-With the optional Windows or Linux x86-64 native build, run a pilot on an idle GPU using the
-same receptor, ligand library and search settings as the production screen.
-For fixed rigid Vina screening at 512 starts and 60 steps, use
+Use a representative sample on an idle GPU. A stream is a queue of work
+inside one CUDA process. Batches on separate streams use the same receptor
+maps but have their own pose buffers. More streams can hide time spent
+moving data, until the GPU, host or file system becomes the limiting factor.
+
+## Run a pilot
+
+Follow the [stream setup](../README.md#high-throughput-screening-on-nvidia-gpus)
+first. Keep the receptor, box, library, GPU, seed and search settings the same
+as in production. This example requires working stream support.
 
 ```sh
-shoal autotune --tune-streams --backend cuda --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --rounds 3 --finalists 48 --refine-steps 54 --num-modes 1 --sample-size 1024 --worker-counts 1 4 7 --batch-sizes 16 32 --report tuning.json
+shoal autotune --tune-streams --backend cuda --warp-reduce --device 0 --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --sample-size 2048 --report tuning.json
 ```
 
-The pilot uses one reproducible sample for every measured run. It needs at
-least 64 distinct files. Use at least 256 to fill four batches of 64, and
-prefer a larger sample to reduce the impact of startup time.
+Without `--tune-streams`, the tuner detects eligible CUDA screens and uses
+the same stream grid. It falls back to conventional workers for other jobs
+and explains why a CUDA job couldn't use streams. A normal docking command
+doesn't run a pilot or load an earlier report.
 
-1. After warm-up, the tuner runs a conventional reference with
-   `--workers 1 --batch 64 --streams 0`.
-2. It runs the requested worker and batch combinations with `--streams 0`
-   and tests one worker at batch caps of 16, 32 and 64 with each stream
-   count from one through four. The reference counts once if it is already in the grid.
-3. It repeats the two fastest successful configurations twice each and
-   recommends the best median throughput across three trials. A conventional
-   winner has an explicit `--streams 0`. Apply the printed flags to the
-   same production inputs and keep the same seed.
+| Goal | Options to add to the pilot |
+| --- | --- |
+| Try one process with 1–8 streams and batch caps 16, 32 and 64 | None |
+| Test a narrower range | `--stream-counts 2 3 4 --batch-sizes 32 64` |
+| Compare streams with conventional workers | `--worker-counts 1 2 4` |
+| Compare conventional workers only | Replace `--tune-streams` with `--no-tune-streams` |
 
-Timing covers dispatch, including worker setup, ligand loading, docking,
-pose writes and score CSV output. Argument parsing, sample selection and
-byte comparisons are outside the timer. Every successful run, including
-each confirmation, must reproduce the entire reference CSV and every
-PDBQT byte for byte. Fresh files at identical temporary paths keep the
-CSV's pose paths comparable. A difference stops tuning without a
-recommendation or report.
+`--stream-counts` requires streaming. `--batch-sizes` controls both paths
+when comparing them. The conventional-only defaults are 1, 4, 7, 10 and 12
+workers at caps of 8, 16 and 32. Stream trials always use one process.
 
-The optional JSON report records the stream count for each setting and
-the number of successful comparisons against the reference. Failed runs
-have a `null` time and cannot win. Without `--tune-streams`, the original
-worker and batch sweep and report format apply.
+## How Shoal picks a configuration
+
+1. Shoal samples up to `--sample-size` distinct ligand files (default 1,024).
+   Stream tuning needs at least 64 files for the reference. Configurations
+   without a full batch per stream or worker are skipped. Use at least 512
+   ligands for the full stream grid (8 × 64).
+2. After warm-up, a stream pilot runs a conventional reference with
+   `--workers 1 --batch 64 --streams 0`. Every successful trial, including
+   confirmations, must reproduce its score CSV and all PDBQT files byte for
+   byte. A mismatch stops tuning without a recommendation.
+3. The tuner measures the other configurations in randomized order. It
+   repeats the two fastest successful ones twice each and recommends the
+   highest median throughput across three trials. The JSON report records
+   times, settings and verification counts. A failed trial has a `null`
+   time and cannot win.
+
+Timing covers dispatch, worker setup, ligand loading, docking and pose
+output. Stream pilots also time the score CSV. Argument parsing, sample
+selection and byte comparisons are outside the timer. The tuner discards
+temporary outputs and never changes the scoring function or search budget.
+
+## Use the result
+
+Copy the recommended flags into your full screening command. For example,
+a recommendation of `--workers 1 --batch 32 --streams 7` gives
+
+```sh
+shoal --backend cuda --warp-reduce --device 0 --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --workers 1 --batch 32 --streams 7 --out-dir docked
+```
+
+Keep the original search settings, device and seed. A winner with
+`--streams 0` uses conventional workers. If rates are close, compare the
+leading settings on a larger sample before committing a long screen.
+Retune after changing the GPU, host, storage, input distribution, backend,
+software version, starts or steps. Reuse the flags on equivalent machines.
