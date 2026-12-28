@@ -91,6 +91,10 @@ def main():
     executable = "shoal.exe" if system == "windows" else "shoal"
     for name in ("README.md", "LICENSE"):
         shutil.copyfile(ROOT / name, bundle / name)
+    # Keep the setup and tuning guides linked from the README available offline.
+    (bundle / "docs").mkdir(exist_ok=True)
+    for guide in ("stream-tuning.md", "linux-streams.md", "development.md"):
+        shutil.copyfile(ROOT / "docs" / guide, bundle / "docs" / guide)
     shutil.copytree(ROOT / "examples", bundle / "examples",
                     ignore=shutil.ignore_patterns("__pycache__", "*_docked.pdbqt", "*_out.pdbqt"))
     if system == "macos":

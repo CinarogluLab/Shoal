@@ -12,7 +12,7 @@ Shoal docks prepared small molecules into protein binding sites on a GPU. It sup
 
 ## Install
 
-For a first run, download a precompiled bundle from the [latest release](https://github.com/QuantumAI4Bio/Shoal/releases/latest). Windows and Linux x86-64 bundles support [CUDA setup](#experimental-cuda-backend). **For CUDA streams and the new tuner, use the [source instructions](#high-throughput-screening-on-nvidia-gpus) below.** The published v0.1.4 executables support conventional workers only.
+Download a precompiled bundle from the [latest release](https://github.com/QuantumAI4Bio/Shoal/releases/latest). All four bundles support OpenCL. Starting with v0.1.5, the Windows and Linux x86-64 bundles include the native helper for [CUDA streams](#high-throughput-screening-on-nvidia-gpus) and the [stream tuner](#tune-gpu-batch-settings-optional). Run `install-cuda` once to enable CUDA on a compatible NVIDIA GPU.
 
 | Platform | Release archive |
 | --- | --- |
@@ -85,7 +85,16 @@ Open `scores.csv` in the output directory for one row per input in input order. 
 
 For a fast first pass with a rigid receptor, start with **one Shoal process per GPU**. CUDA streams let that process work on several batches at once using a single copy of the receptor maps. Each batch contains different ligands. The stream count is separate from the 32 GPU threads that cooperate to refine one pose.
 
-**1. Set up streaming.** On Windows or Linux x86-64, use an NVIDIA driver compatible with CUDA 12.9 and a C++ compiler (MSVC x64 with the Windows SDK or g++ 11 or newer). From an activated Python environment, run the following. Skip the first two lines if you're already in the source directory. See the [Linux walkthrough](docs/linux-streams.md) for system packages.
+**1. Set up streaming.** Use an NVIDIA driver compatible with CUDA 12.9 on Windows or Linux x86-64.
+
+**Precompiled bundle (v0.1.5 or newer).** Open a terminal in the extracted `shoal/` directory and run the commands for your platform. The first command downloads the CUDA runtime into `cuda-runtime/`. You can then go straight to step 2 without installing Python or a compiler.
+
+| Platform | One-time setup | Check the GPU |
+| --- | --- | --- |
+| Windows PowerShell | `.\shoal.exe install-cuda` | `.\shoal.exe --backend cuda --list-devices` |
+| Linux | `./shoal install-cuda` | `./shoal --backend cuda --list-devices` |
+
+**Building from source.** Use MSVC x64 with the Windows SDK or g++ 11 or newer. From an activated Python environment, run the following. Skip the first two lines if you're already in the source directory. See the [Linux walkthrough](docs/linux-streams.md) for system packages.
 
 ```sh
 git clone https://github.com/QuantumAI4Bio/Shoal.git
