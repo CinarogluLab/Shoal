@@ -2,7 +2,7 @@
 
 Shoal docks prepared small molecules into protein binding sites on a GPU. It supports single-ligand docking, library screening, and flexible receptor side chains. The default scoring function is Vina. Shoal uses OpenCL by default and supports [experimental CUDA docking](#experimental-cuda-backend) on NVIDIA GPUs.
 
-[First docking job](#run-your-first-docking-job) · [Screen a library](#screen-a-ligand-library) · [Tune one GPU](#tune-gpu-batch-settings-optional) · [Flexible docking](#dock-with-flexible-receptor-side-chains)
+[First docking job](#run-your-first-docking-job) · [Screen a library](#screen-a-ligand-library) · [Maximize GPU throughput](#maximize-gpu-throughput) · [Scoring functions](#choose-a-scoring-function) · [Flexible docking](#dock-with-flexible-receptor-side-chains)
 
 [Read the preprint](https://arxiv.org/abs/2612.07960) · [How to cite Shoal](#citation)
 
@@ -12,7 +12,7 @@ Shoal docks prepared small molecules into protein binding sites on a GPU. It sup
 
 ## Install
 
-Download a precompiled bundle from the [latest release](https://github.com/QuantumAI4Bio/Shoal/releases/latest). All four bundles support OpenCL. Starting with v0.1.5, the Windows and Linux x86-64 bundles include the native helper for [CUDA streams](#high-throughput-screening-on-nvidia-gpus) and the [stream tuner](#tune-gpu-batch-settings-optional). Run `install-cuda` once to enable CUDA on a compatible NVIDIA GPU.
+Download a precompiled bundle from the [latest release](https://github.com/QuantumAI4Bio/Shoal/releases/latest). All four bundles support OpenCL. Starting with v0.1.5, the Windows and Linux x86-64 bundles include the native helper for [CUDA streams](#maximize-gpu-throughput) and the [stream tuner](#4-find-the-best-stream-count-and-batch-size). Run `install-cuda` once to enable CUDA on a compatible NVIDIA GPU.
 
 | Platform | Release archive |
 | --- | --- |
@@ -81,13 +81,15 @@ Library runs default to `./docked/` and write one `<ligand>_out.pdbqt` file per 
 
 Open `scores.csv` in the output directory for one row per input in input order. Use `--summary PATH` for a different CSV location or to request one for a single-ligand run. The CSV records the ligand path, the score of its top-ranked pose, the planned pose path, a status, any error, and CNNscore when available. Failed rows have blank scores, and the CLI exits nonzero if any ligand fails. Successful pose files are still available. To rank Vina results, filter for `status=ok` and sort `best_score` from lowest to highest.
 
-### High-throughput screening on NVIDIA GPUs
+## Maximize GPU throughput
 
-For a fast first pass with a rigid receptor, start with **one Shoal process per GPU**. CUDA streams let that process work on several batches at once using a single copy of the receptor maps. Each batch contains different ligands. The stream count is separate from the 32 GPU threads that cooperate to refine one pose.
+For a large library on an NVIDIA GPU, start with **one CUDA process per GPU** and tune how many batches it runs at once. Each CUDA stream is a queue that processes batches of ligands. While one stream is moving data, another can run computations. Streams share one copy of the receptor grids. The best stream count depends on the GPU, the molecules and how quickly the host can read and write files. If you already have CUDA and a ligand list, jump to [the tuner](#4-find-the-best-stream-count-and-batch-size).
 
-**1. Set up streaming.** Use an NVIDIA driver compatible with CUDA 12.9 on Windows or Linux x86-64.
+### 1. Set up CUDA
 
-**Precompiled bundle (v0.1.5 or newer).** Open a terminal in the extracted `shoal/` directory and run the commands for your platform. The first command downloads the CUDA runtime into `cuda-runtime/`. You can then go straight to step 2 without installing Python or a compiler.
+Use an NVIDIA driver compatible with CUDA 12.9 on Windows or Linux x86-64. Select the GPU number printed by `shoal --backend cuda --list-devices`. The examples below use device 0.
+
+**Precompiled bundle (v0.1.5 or newer).** Open a terminal in the extracted `shoal/` directory and run the commands for your platform. The first command downloads the CUDA runtime into `cuda-runtime/`. Use `.\shoal.exe` on Windows or `./shoal` on Linux wherever the examples below use `shoal`.
 
 | Platform | One-time setup | Check the GPU |
 | --- | --- | --- |
@@ -104,19 +106,62 @@ python scripts/build_cuda_host.py
 shoal --backend cuda --list-devices
 ```
 
-**2. Pick a search budget.** We use **512 starts, 60 steps and one output pose** for a fast first pass. This explores fewer initial poses than the default 2,048 starts. Check pose recovery or enrichment on a representative set before scaling up.
+### 2. Choose the search budget
 
-**3. Screen the library.** Replace the input paths below. Three streams with up to 64 ligands per batch are a starting point. To find the best combination for your GPU, [run the optional tuner](#tune-gpu-batch-settings-optional) first.
+For a fast first pass, try **512 starts, 60 steps and one output pose** with the default Vina scoring function. This searches fewer starting poses than the default of 2,048. Check pose recovery or enrichment on a representative set for your target before screening the full library. Keep this budget fixed while tuning the GPU.
 
-```sh
-shoal --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --streams 3 --batch 64 --out-dir docked-cuda
+Streaming supports a **rigid receptor** with default Vina weights, fixed refinement, `--warp-reduce` and `--num-modes 1`. Supported starts/steps combinations are 256/60, 512/60, 1024/60, 2048/60 and 2048/120. Leave rounds, finalists, final refinement, sorting and shape specialization at their defaults.
+
+### 3. Prepare a reusable ligand list
+
+For large libraries, try `--ligand-index` to skip rebuilding the list of paths on every run. Shoal still validates the inputs. Create `ligands.txt` once from the prepared PDBQT files directly inside `ligands/`. These commands write one absolute path per line. Regenerate the list if you move, add or remove files.
+
+**Windows PowerShell**
+
+```powershell
+$files = Get-ChildItem -LiteralPath .\ligands -File -Filter '*.pdbqt' | Sort-Object Name | Select-Object -ExpandProperty FullName
+[System.IO.File]::WriteAllLines((Join-Path $PWD 'ligands.txt'), [string[]]$files)
 ```
 
-On one RTX 4090, this configuration screened 100,000 prepared ZINC ligands against 2BM2 at a median **2,469 ligands/s** over three runs. This includes reading the prepared files and writing poses. Rates depend on molecular complexity, GPU, host CPU and storage.
+**Linux**
 
-Streaming supports fixed refinement with the default Vina weights, `--warp-reduce`, `--num-modes 1`, and the standard rounds, finalists and final refinement settings. Supported starts/steps are 256/60, 512/60, 1024/60, 2048/60 and 2048/120. Keep sorting and shape specialization enabled. For flexible receptors, other scoring functions, staged refinement or multiple poses, omit `--streams` to use conventional workers.
+```sh
+find "$PWD/ligands" -maxdepth 1 -type f -name '*.pdbqt' | LC_ALL=C sort > ligands.txt
+```
 
-### Default settings and GPU workers
+On a Windows PC with an RTX 4090, screening 10,000 prepared ligands took **5.06 s with `--ligand-index`** and **8.04 s with `--ligand-dir`**. These are median times over three runs per input method, excluding one-time index creation. Both used 512 starts, 60 steps, three streams and a batch cap of 64. The poses and scores matched. The savings depend on the filesystem.
+
+For small libraries, you can substitute `--ligand-dir ligands` for `--ligand-index ligands.txt` in both commands below.
+
+### 4. Find the best stream count and batch size
+
+Run this optional pilot on an idle GPU with your receptor, box and ligand list. It samples up to 2,048 ligands. Use at least 1,280 distinct input files to fill all 20 streams at the largest batch size.
+
+```sh
+shoal autotune --tune-streams --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-index ligands.txt --starts 512 --steps 60 --num-modes 1 --sample-size 2048 --report tuning.json
+```
+
+The tuner tries **1–20 streams** with **16, 32 and 64 ligands per batch**. A higher number of streams can help overlap transfers, but each active batch also needs GPU memory. It checks the scores and pose files against a conventional one-worker run byte for byte, then repeats the two fastest successful configurations. The `Recommended:` line gives the winner by median throughput over three trials. Shoal never starts a pilot automatically or changes your defaults.
+
+### 5. Screen the library
+
+Replace `--workers 1 --batch 64 --streams 3` below with the worker, batch and stream flags from your recommendation. If you skip tuning, the example is a starting point. A recommendation of `--streams 0` selects conventional workers.
+
+```sh
+shoal --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-index ligands.txt --starts 512 --steps 60 --num-modes 1 --workers 1 --batch 64 --streams 3 --out-dir docked-cuda
+```
+
+In a separate RTX 4090 benchmark, three streams with a batch cap of 64 screened 100,000 prepared ZINC ligands against 2BM2 at a median **2,469 ligands/s** over three runs. This includes reading the prepared files and writing poses. Rates depend on molecular complexity, GPU, host CPU and storage.
+
+### Practical tips for large screens
+
+- **Confirm the recommendation.** Time the top configurations on a larger sample with the same output settings. Compare completed ligands per second and check `scores.csv` for failures. If two settings perform similarly, choose the one that uses less memory.
+- **Keep the GPU fed.** Run one library command per receptor instead of launching Shoal per ligand. Use fast local storage for inputs and poses when possible. A single process can reuse its receptor grids across all batches.
+- **Scale across GPUs.** Split the library into non-overlapping lists. Run one command per device with a different `--device`, ligand list and output directory. Reuse a pilot on equivalent machines.
+- **Retune when the workload changes.** Repeat the pilot after changing starts, steps, scoring, output modes, refinement, backend or Shoal version, or after substantial changes to the GPU, host, storage, receptor or library.
+- **Using a flexible receptor, another scoring function or multiple output poses?** Omit `--streams` and tune conventional workers with your actual search options. The same approach works with OpenCL.
+
+## Default settings and GPU workers
 
 | Option | Default | What it controls |
 | --- | ---: | --- |
@@ -142,19 +187,9 @@ Run `shoal --help` for the full option list.
 
 ### Tune GPU batch settings (optional)
 
-Run `shoal autotune` once on an idle GPU using the same inputs and search settings as your planned screen. Tuning is optional. Installing Shoal or launching a normal docking job never starts a pilot or changes your defaults.
+For a rigid Vina screen, follow the [CUDA stream pilot](#4-find-the-best-stream-count-and-batch-size). To shorten that pilot, add `--stream-counts 1 3 10 20`. Use a new JSON report path for each run.
 
-```sh
-shoal autotune --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --sample-size 2048 --report tuning.json
-```
-
-For eligible CUDA screens, the tuner tries **1–20 streams at batch caps of 16, 32 and 64** in a single process. It compares each successful trial's score CSV and every pose file byte for byte with a conventional one-process run. A mismatch stops the pilot. The tuner repeats the two fastest settings twice each, then prints the one with the highest median throughput over three trials.
-
-Copy the flags on the `Recommended:` line into the screening command above, replacing the corresponding options. For example, if the tuner picks seven streams at batch 32, use `--workers 1 --streams 7 --batch 32`. A recommendation of `--streams 0` selects conventional execution. Use a fresh filename for each JSON report.
-
-- **Sample size.** Use at least 1,280 distinct ligands to fill all 20 streams at the largest cap. For a quicker pilot, add `--stream-counts 1 2 3 4 6 8 12 16 20`. Confirm close results on a larger sample. More streams need more memory and can be slower.
-- **Other configurations.** For OpenCL or CUDA jobs that cannot stream, the tuner tests conventional workers and batch sizes. Use `--tune-streams` to require stream support, `--no-tune-streams` for workers only, or `--worker-counts 1 2 4` to include those worker layouts alongside eligible streams. See [tuning options and verification](docs/stream-tuning.md).
-- **When to retune.** Repeat the pilot after changing starts, steps, scoring, output modes, refinement, backend or Shoal version. Retune for a new GPU model or substantial changes to the receptor, library, host or storage. On equivalent cloud VMs, reuse the chosen flags and start one command per GPU.
+For other workloads, run `shoal autotune` with your docking flags and `--report tuning.json` in place of the output directory. Omit `--tune-streams` to let Shoal choose an eligible pilot. Use `--no-tune-streams` to test only conventional workers. To compare conventional workers alongside an eligible stream search, add `--worker-counts 1 2 4`. See [tuning options and verification](docs/stream-tuning.md).
 
 ## Experimental CUDA backend
 
@@ -172,7 +207,7 @@ shoal --backend cuda --warp-reduce --receptor examples/1iep/receptor.pdbqt --lig
 ```
 
 For library screening, add `--backend cuda --warp-reduce` to the
-screening command. Pass the same flags to [the autotuner](#tune-gpu-batch-settings-optional)
+screening command. Pass the same flags to [the autotuner](#4-find-the-best-stream-count-and-batch-size)
 to select a schedule for your workload. CUDA compiles and caches
 its kernels on first use. Backend selection can change the poses and scores
 found at the same seed.
@@ -186,7 +221,7 @@ The following optimizations also work without streams for eligible searches.
 - **Duplicate checks.** The distance calculation stops as soon as the partial sum proves two poses are too far apart to be duplicates.
 - **Final refinement.** Larger launches can refine the default 48 finalists for each of 16 ligands together.
 
-These changes keep the scoring function and search budget fixed. The gains depend on the workload. Use the [optional tuner](#tune-gpu-batch-settings-optional) to remeasure scheduling on your GPU after upgrading.
+These changes keep the scoring function and search budget fixed. The gains depend on the workload. Use the [optional tuner](#4-find-the-best-stream-count-and-batch-size) to remeasure scheduling on your GPU after upgrading.
 
 ## Choose a scoring function
 
@@ -239,7 +274,7 @@ mk_prepare_receptor.py -i receptorH.pdb -o receptor -p -v --box_center 15.190 53
 shoal --receptor receptor_rigid.pdbqt --flex receptor_flex.pdbqt --config receptor.box.txt --ligand ligand.pdbqt --out flex_out.pdbqt
 ```
 
-Use the box and residue IDs appropriate for your receptor. Every output model includes the ligand pose and matching side-chain coordinates. All five search scoring functions support flexible side chains. For AutoDock4, generate maps from the rigid part alone and supply `--scoring ad4 --maps PREFIX --flex receptor_flex.pdbqt`. GNINA can rerank flexible poses using each pose’s own receptor conformation. The engine accepts up to 128 atoms and 32 torsions per ligand, and up to 256 atoms and 96 torsions across the ligand and moving side chains combined. See the [split-receptor preparation walkthrough](https://autodock-vina.readthedocs.io/en/latest/docking_flexible.html).
+Use the box and residue IDs appropriate for your receptor. Every output model includes the ligand pose and matching side-chain coordinates. Ten of the [13 scoring options](#choose-a-scoring-function) support flexible side chains. Only `vina_xb`, `vinaSH` and `vina_xbsh` require a rigid receptor. For AutoDock4, generate maps from the rigid part alone and supply `--scoring ad4 --maps PREFIX --flex receptor_flex.pdbqt`. GNINA can rerank flexible poses using each pose’s own receptor conformation. The engine accepts up to 128 atoms and 32 torsions per ligand, and up to 256 atoms and 96 torsions across the ligand and moving side chains combined. See the [split-receptor preparation walkthrough](https://autodock-vina.readthedocs.io/en/latest/docking_flexible.html).
 
 ## Build from source
 
@@ -260,7 +295,7 @@ python -m shoal --version
 python -m shoal --backend cuda --list-devices
 ```
 
-Build bundles natively for each OS and architecture. On Windows and Linux x86-64, the build includes the stream helper and needs the [C++ compiler described above](#high-throughput-screening-on-nvidia-gpus). Add `--no-cuda-host` to the build command to package conventional execution only. Activate a Python virtual environment and run the following.
+Build bundles natively for each OS and architecture. On Windows and Linux x86-64, the build includes the stream helper and needs the [C++ compiler described above](#maximize-gpu-throughput). Add `--no-cuda-host` to the build command to package conventional execution only. Activate a Python virtual environment and run the following.
 
 ```sh
 python -m pip install . "pyinstaller>=6.12,<7"

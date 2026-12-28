@@ -7,7 +7,7 @@ moving data, until the GPU, host or file system becomes the limiting factor.
 
 ## Run a pilot
 
-Follow the [stream setup](../README.md#high-throughput-screening-on-nvidia-gpus)
+Follow the [stream setup](../README.md#maximize-gpu-throughput)
 first. Keep the receptor, box, library, GPU, seed and search settings the same
 as in production. This example requires working stream support.
 
