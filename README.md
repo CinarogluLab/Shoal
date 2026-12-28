@@ -75,7 +75,7 @@ Check `example-screen/scores.csv` for two rows with `status=ok`. For your own sc
 shoal --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --out-dir docked --num-modes 1
 ```
 
-**Shoal indexes `--ligand-dir` automatically** for docking and autotuning in the current source code. It caches the sorted filenames and checks the directory on each run, so adding, removing or renaming a ligand updates the list. Shoal always reads the current PDBQT files. The cache contains no molecular data, scores or poses.
+**Shoal indexes `--ligand-dir` automatically** for docking and autotuning starting with v0.1.7. It caches the sorted filenames and checks the directory on each run, so adding, removing or renaming a ligand updates the list. Shoal always reads the current PDBQT files. The cache contains no molecular data, scores or poses.
 
 For a subset, a custom order or files in several folders, replace `--ligand-dir ligands` with `--ligand-index ligands.txt`. Put one PDBQT path on each line. Relative paths resolve from the directory containing the index. Blank lines and lines starting with `#` are ignored. You can also give several paths after `--ligand`. Shoal checks every supplied input path before docking.
 
