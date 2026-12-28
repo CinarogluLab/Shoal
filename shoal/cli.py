@@ -165,7 +165,7 @@ def _parser(*, tuning=False):
                      help="GPU compute backend (CUDA is experimental)")
     if not tuning:
         gpu.add_argument("--list-devices", action="store_true", help="list GPUs for the selected backend and exit")
-        gpu.add_argument("--streams", type=int, choices=range(_MAX_STREAMS + 1), default=0,
+        gpu.add_argument("--streams", type=int, metavar="N", choices=range(_MAX_STREAMS + 1), default=0,
                          help=f"CUDA batch streams in one process (1–{_MAX_STREAMS}, Windows or Linux x86-64 native build, "
                               "fixed rigid top-1 Vina). 0 uses the conventional worker path.")
         gpu.add_argument("--batch", type=int, default=16, help="ligands per worker's GPU batch (default: %(default)s)")

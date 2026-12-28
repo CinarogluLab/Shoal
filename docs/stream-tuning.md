@@ -22,7 +22,7 @@ doesn't run a pilot or load an earlier report.
 
 | Goal | Options to add to the pilot |
 | --- | --- |
-| Try one process with 1–8 streams and batch caps 16, 32 and 64 | None |
+| Try one process with 1–20 streams and batch caps 16, 32 and 64 | None |
 | Test a narrower range | `--stream-counts 2 3 4 --batch-sizes 32 64` |
 | Compare streams with conventional workers | `--worker-counts 1 2 4` |
 | Compare conventional workers only | Replace `--tune-streams` with `--no-tune-streams` |
@@ -33,10 +33,10 @@ workers at caps of 8, 16 and 32. Stream trials always use one process.
 
 ## How Shoal picks a configuration
 
-1. Shoal samples up to `--sample-size` distinct ligand files (default 1,024).
+1. Shoal samples up to `--sample-size` distinct ligand files (default 2,048 for streams and 1,024 for workers).
    Stream tuning needs at least 64 files for the reference. Configurations
-   without a full batch per stream or worker are skipped. Use at least 512
-   ligands for the full stream grid (8 × 64).
+   without a full batch per stream or worker are skipped. Use at least 1,280
+   ligands for the full stream grid (20 × 64).
 2. After warm-up, a stream pilot runs a conventional reference with
    `--workers 1 --batch 64 --streams 0`. Every successful trial, including
    confirmations, must reproduce its score CSV and all PDBQT files byte for

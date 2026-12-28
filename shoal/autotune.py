@@ -31,12 +31,12 @@ _WORKER_COUNTS = (1, 4, 7, 10, 12)
 def add_options(parser):
     """Add calibration options to the opt-in CLI parser."""
     group = parser.add_argument_group("Batch calibration")
-    group.add_argument("--sample-size", type=int, default=1024,
-                       help="maximum ligands sampled per trial (default: %(default)s)")
+    group.add_argument("--sample-size", type=int,
+                       help="maximum ligands sampled per trial (default: 2048 for streams, 1024 otherwise)")
     group.add_argument("--tune-streams", action=BooleanOptionalAction,
                        help="require CUDA stream tuning or disable it (default: automatic for eligible "
                             "CUDA screens with --warp-reduce --num-modes 1 and the native host library)")
-    group.add_argument("--stream-counts", type=int, nargs="+", choices=range(1, _MAX_STREAMS + 1),
+    group.add_argument("--stream-counts", type=int, metavar="N", nargs="+", choices=range(1, _MAX_STREAMS + 1),
                        help=f"require stream tuning and choose counts to test (default: 1–{_MAX_STREAMS})")
     group.add_argument("--worker-counts", type=int, nargs="+",
                        help="also compare these conventional process counts during stream tuning, "
@@ -207,7 +207,7 @@ def _candidates(args, count):
 def tune(args, center, size, search, num_modes, gnina):
     """Test a grid of scheduling settings and confirm the two fastest candidates."""
     grids = (args.worker_counts or (), args.batch_sizes or ())
-    if args.sample_size < 2 or any(value < 1 for grid in grids for value in grid):
+    if (args.sample_size is not None and args.sample_size < 2) or any(value < 1 for grid in grids for value in grid):
         raise ValueError("Use at least two sampled ligands and positive worker counts and batch sizes")
     if args.report and (args.report.exists() or args.report.is_symlink()):
         raise ValueError(f"Tuning report already exists: {args.report}")
@@ -215,8 +215,10 @@ def tune(args, center, size, search, num_modes, gnina):
         raise ValueError(f"Tuning report directory does not exist: {args.report.parent}")
 
     ligands = _ligand_paths(args)
-    count = min(args.sample_size, len(ligands))
+    count = min(args.sample_size or 2048, len(ligands))
     args.tune_streams = _use_streams(args, count)
+    if not args.tune_streams and args.sample_size is None:
+        count = min(1024, count)
     candidates = _candidates(args, count)
     if count < 2 or not candidates:
         raise ValueError("Supply a sample large enough for the candidates, or use smaller worker counts and batches")

@@ -37,14 +37,14 @@ PY="$PWD/.venv/bin/python"
 ```
 
 Require two passes and zero skips. Omit the `-k` filter to check all five
-budgets. Each case runs 33 inputs at batch 4 with 0, 1, 3 and 8 streams. It
+budgets. Each case runs 81 inputs at batch 4 with 0, 1, 3, 8 and 20 streams. It
 compares the full ordered CSV and all pose files at identical paths. The
 comparison is against conventional execution on the same OS, GPU and
 software environment. Linux poses use LF, Windows poses use CRLF and CSV
 uses the existing csv.writer dialect on both.
 
 For a representative pilot, set RECEPTOR, BOX and LIGANDS to absolute
-paths. Use at least 512 distinct ligand files to fill eight batches. Use
+paths. Use at least 1,280 distinct ligand files to fill 20 batches. Use
 a fresh report path per run and the intended production seed.
 
 ```bash
@@ -60,11 +60,11 @@ done
 
 Check each report for byte equivalence and successful timings at the
 intended settings. A null timing means that trial failed. The tuner uses
-one worker at batch caps 16, 32 and 64 with 1–8 streams and repeats the two fastest
+one worker at batch caps 16, 32 and 64 with 1–20 streams and repeats the two fastest
 settings. See [stream tuning](stream-tuning.md) for wider worker sweeps.
 
 The supported budgets are 256/60, 512/60, 1024/60, 2048/60 and 2048/120. Keep rigid default Vina, warp reduction,
 one worker, one mode, default sorting and shapes, fixed refinement 3/48/54,
-a nonnegative seed, batch 2–64 and 1–8 streams. Use a separate fresh output
+a nonnegative seed, batch 2–64 and 1–20 streams. Use a separate fresh output
 directory on a local Linux filesystem for each screen. Overwrites use
 the Python writer. Confirm parity before production use.

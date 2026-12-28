@@ -92,7 +92,7 @@ def test_stream_sweep_keeps_controls_and_verifies_repeats(pilot, capsys, winner)
     pilot.fastest = winner
     assert cli.main(pilot.args) == 0
     assert next(iter(pilot.calls)) == CONTROL
-    streams = {(1, cap, n) for cap in (8, 32, 64) for n in range(1, 9) if cap * n <= 65}
+    streams = {(1, cap, n) for cap in (8, 32, 64) for n in range(1, 21) if cap * n <= 65}
     assert set(pilot.calls) == {(1, 8, 0), (2, 8, 0), (1, 32, 0), (2, 32, 0), CONTROL} | streams
     assert pilot.calls[winner] == 3 and len(pilot.samples) == 20
     assert all(jobs == pilot.samples[0] and len(jobs) == 65 for jobs in pilot.samples)
@@ -145,7 +145,7 @@ def test_default_cuda_pilot_uses_one_process(pilot):
     pilot.fastest = (1, 16, 4)
     assert cli.main(args) == 0
     assert set(pilot.calls) == {CONTROL} | {
-        (1, cap, n) for cap in (16, 32, 64) for n in range(1, 9) if cap * n <= 65
+        (1, cap, n) for cap in (16, 32, 64) for n in range(1, 21) if cap * n <= 65
     }
     assert pilot.calls[pilot.fastest] == 3
     assert json.loads(pilot.report.read_bytes())["recommendation"]["streams"] == 4
@@ -155,12 +155,12 @@ def test_full_grid_and_custom_streams():
     """Measure each depth at each cap once, unless the user narrows the grid."""
     parser = cli._parser(tuning=True)
     args = parser.parse_args(["--tune-streams"])
-    grid = autotune._candidates(args, 512)
-    assert len(grid) == 24
-    assert set(grid) == {(1, cap, n) for cap in (16, 32, 64) for n in range(1, 9)}
-    args = parser.parse_args(["--tune-streams", "--stream-counts", "8", "6", "8",
+    grid = autotune._candidates(args, 2048)
+    assert len(grid) == 60
+    assert set(grid) == {(1, cap, n) for cap in (16, 32, 64) for n in range(1, 21)}
+    args = parser.parse_args(["--tune-streams", "--stream-counts", "20", "6", "20",
                               "--batch-sizes", "32"])
-    assert autotune._candidates(args, 512) == [(1, 32, 6), (1, 32, 8)]
+    assert autotune._candidates(args, 640) == [(1, 32, 6), (1, 32, 20)]
     with pytest.raises(ValueError, match="fill every stream"):
         autotune._candidates(args, 128)
 

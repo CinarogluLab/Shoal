@@ -120,7 +120,7 @@ Streaming supports fixed refinement with the default Vina weights, `--warp-reduc
 | `--num-modes` | 9 | Maximum number of poses written per ligand. |
 | `--seed` | 42 | Random seed for the pose search. |
 | `--workers` | 7 | Maximum processes per GPU for conventional runs. Streaming uses one. |
-| `--streams` | 0 | Set 1–8 to overlap batches in one CUDA process. Zero selects conventional execution. |
+| `--streams` | 0 | Set 1–20 to overlap batches in one CUDA process. Zero selects conventional execution. |
 | `--batch` | 16 | Maximum ligands per batch. Streaming defaults to 64 and accepts 2–64. |
 
 In conventional runs, each worker receives a **disjoint** set of ligands and creates its own GPU context. Shoal starts at most one worker per full batch. Single-ligand runs stay in one process. Set `--workers 1` to use one GPU context. If a GPU has limited memory, try fewer workers or a smaller batch cap.
@@ -139,11 +139,11 @@ Run `shoal autotune` once on an idle GPU using the same inputs and search settin
 shoal autotune --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --sample-size 2048 --report tuning.json
 ```
 
-For eligible CUDA screens, the tuner tries **1–8 streams × batch caps of 16, 32 and 64** in a single process. It compares each successful trial's score CSV and every pose file byte for byte with a conventional one-process run. A mismatch stops the pilot. The tuner repeats the two fastest settings twice each, then prints the one with the highest median throughput over three trials.
+For eligible CUDA screens, the tuner tries **1–20 streams at batch caps of 16, 32 and 64** in a single process. It compares each successful trial's score CSV and every pose file byte for byte with a conventional one-process run. A mismatch stops the pilot. The tuner repeats the two fastest settings twice each, then prints the one with the highest median throughput over three trials.
 
 Copy the flags on the `Recommended:` line into the screening command above, replacing the corresponding options. For example, if the tuner picks seven streams at batch 32, use `--workers 1 --streams 7 --batch 32`. A recommendation of `--streams 0` selects conventional execution. Use a fresh filename for each JSON report.
 
-- **Sample size.** Use at least 512 distinct ligands to fill all eight streams at the largest cap. Try a larger representative sample if the leaders are close. More streams need more memory and can be slower.
+- **Sample size.** Use at least 1,280 distinct ligands to fill all 20 streams at the largest cap. For a quicker pilot, add `--stream-counts 1 2 3 4 6 8 12 16 20`. Confirm close results on a larger sample. More streams need more memory and can be slower.
 - **Other configurations.** For OpenCL or CUDA jobs that cannot stream, the tuner tests conventional workers and batch sizes. Use `--tune-streams` to require stream support, `--no-tune-streams` for workers only, or `--worker-counts 1 2 4` to include those worker layouts alongside eligible streams. See [tuning options and verification](docs/stream-tuning.md).
 - **When to retune.** Repeat the pilot after changing starts, steps, scoring, output modes, refinement, backend or Shoal version. Retune for a new GPU model or substantial changes to the receptor, library, host or storage. On equivalent cloud VMs, reuse the chosen flags and start one command per GPU.
 
