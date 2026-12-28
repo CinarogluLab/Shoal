@@ -2,6 +2,7 @@
 
 from copy import copy
 from dataclasses import dataclass, replace
+import math
 from pathlib import Path
 import sys
 import time
@@ -15,7 +16,11 @@ from .flexible import (
     MAX_FLEX_ATOMS, MAX_FLEX_TORSIONS, FlexibleJob, FlexibleReceptor, join_ligand, read_flexible_receptor,
 )
 from .output import open_output
-from .structure import SMINA_CHARGE_MAP, Ligand, prepare_ad4, prepare_smina, read_ligand, read_receptor
+from .structure import (
+    LINF9_MAP_COUNT, SMINA_CHARGE_MAP, VINARDO_SMINA_MAP_COUNT,
+    Ligand, prepare_ad4, prepare_scorer_types, prepare_smina, prepare_xbsh,
+    read_ligand, read_receptor,
+)
 
 
 _TILE = 5
@@ -42,7 +47,12 @@ _SMINA_AFFINITY = {
     "dkoes_scoring": (0.317267, -2.469020),
     "dkoes_fast": (0.285035, -2.467357),
 }
-SCORING_FUNCTIONS = ("vina", "vinardo", "ad4", *_SMINA_AFFINITY)
+_XBSH_SCORERS = ("vina_xb", "vinaSH", "vina_xbsh")
+_CHI_SCORERS = ("vina_carb", "glycotorch")
+SCORING_FUNCTIONS = (
+    "vina", "vinardo", "vinardo_smina", "mvina", "lin_f9", "ad4",
+    *_SMINA_AFFINITY, *_XBSH_SCORERS, *_CHI_SCORERS,
+)
 _VINA_WEIGHT_NAMES = ("GAUSS1", "GAUSS2", "REPULSION", "HYDROPHOBIC", "HBOND")
 # Element identity per scoring type, for symmetry-corrected pose RMSD.
 _ELEMENTS = np.asarray([0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9])
@@ -89,6 +99,12 @@ def _batch_source(source):
 #ifdef SHOAL_CHARGES
     charges += job[6];
 #endif
+#ifdef SHOAL_XBSH
+    sites += 4 * job[6];
+#endif
+#ifdef SHOAL_CHI
+    chi_bounds += 2 * get_group_id(1);
+#endif
     axes += job[7];
     unit_axes += job[7];
     peer_offsets += job[8];
@@ -104,10 +120,12 @@ def _job_bytes(ligand, search, alignment, scoring="vina"):
     coordinate_bytes = 16 * atoms
     state_bytes = 4 * (7 + torsions)
     peers = ligand.ad4.peers if scoring == "ad4" else ligand.peers
-    atom_bytes = 28 if scoring in ("ad4", "dkoes_scoring") else 24
+    atom_bytes = 28 if scoring in ("ad4", "dkoes_scoring") else 40 if scoring in _XBSH_SCORERS else 24
     metadata_bytes = 52 if isinstance(ligand, FlexibleJob) else 44
     packed_bytes = atom_bytes * atoms + 24 * torsions + 4 * sum(map(len, peers)) + metadata_bytes
     packed_bytes += 4 * atoms * max(0, (torsions - 1) // 32)
+    if scoring in _CHI_SCORERS and ligand.chi is not None:
+        packed_bytes += 8 + 32 * len(ligand.chi.terms)
     alignment_bytes = (alignment - 1) * 16
 
     def phase(poses, previous):
@@ -274,7 +292,7 @@ def _xyz(value, label):
     return data
 
 
-def _tiles(receptor, origin, dims, spacing):
+def _tiles(receptor, origin, dims, spacing, cutoff=8.0):
     """Pack receptor atom indices that may contact any point in each grid tile."""
     counts = (dims + _TILE - 1) // _TILE
     z, y, x = np.indices(tuple(counts[::-1]), dtype=np.int32)
@@ -282,11 +300,12 @@ def _tiles(receptor, origin, dims, spacing):
     lo = origin + (starts * spacing).astype(np.float32)
     # Include the interval to the next tile for continuous-coordinate scoring.
     hi = origin + (np.minimum(starts + _TILE, dims - 1) * spacing).astype(np.float32)
+    cutoff2 = cutoff * cutoff + 0.001
     offsets = [0]
     indices = []
     for low, high in zip(lo, hi, strict=True):
         distance = np.maximum(low - receptor, receptor - high).clip(min=0)
-        selected = np.flatnonzero(np.einsum("ij,ij->i", distance, distance) <= 64.001)
+        selected = np.flatnonzero(np.einsum("ij,ij->i", distance, distance) <= cutoff2)
         indices.append(selected)
         offsets.append(offsets[-1] + len(selected))
     return counts, np.asarray(offsets, dtype=np.int32), np.concatenate(indices).astype(np.int32)
@@ -314,6 +333,8 @@ def _ligand_arrays(ligand, scoring="vina"):
         types, pairs, charges = ligand.ad4.types, ligand.ad4.peers, ligand.ad4.charges
     elif scoring == "dkoes_scoring":
         types, charges = ligand.smina.types, ligand.smina.charges
+    elif ligand.scorer_types and scoring in ligand.scorer_types:
+        types = ligand.scorer_types[scoring]
     offsets = np.cumsum([0, *(len(row) for row in pairs)], dtype=np.int32)
     peers = np.asarray([index for row in pairs for index in row], dtype=np.int32)
     if isinstance(ligand, FlexibleJob):
@@ -324,7 +345,11 @@ def _ligand_arrays(ligand, scoring="vina"):
         coords = ligand.coords - ligand.pivot
     buffers = (_pack4(coords, types), membership.ravel(),
                ligand.axes, _pack4(unit_axes), offsets, peers)
-    return (*buffers, charges) if charges is not None else buffers
+    if charges is not None:
+        buffers = (*buffers, charges)
+    if scoring in _XBSH_SCORERS:
+        buffers = (*buffers, ligand.xbsh_sites.ravel())
+    return buffers
 
 
 def _random_states(rng, count, center, size, torsions):
@@ -418,6 +443,10 @@ class DockingSession:
         self._autogrid = None
         self._flex = None
         self._smina_solvation = scoring == "dkoes_scoring"
+        self._xbsh = scoring in _XBSH_SCORERS
+        self._chi = scoring in _CHI_SCORERS
+        if self._xbsh and flex is not None:
+            raise ValueError(f"{scoring} does not support flexible receptor side chains")
         if vina_weights is not None:
             if scoring != "vina":
                 raise ValueError("Custom Vina weights require Vina scoring")
@@ -508,6 +537,7 @@ class DockingSession:
         compiled = time.perf_counter()
 
         self._receptor_charges = ()
+        self._receptor_xbsh = ()
         self._flex_buffers = ()
         if self._autogrid:
             # The AD4 kernel uses interactions from the supplied grids.
@@ -528,26 +558,49 @@ class DockingSession:
                 partners = np.asarray([atom for row in rows for atom in row], dtype=np.int32)
                 self._flex_buffers = (self._read_buffer(offsets), self._read_buffer(partners))
             else:
-                loaded = read_receptor(receptor, smina_solvation=self._smina_solvation)
+                loaded = read_receptor(receptor, smina_solvation=self._smina_solvation,
+                                       scoring=scoring)
+            cutoff = 12.0 if scoring == "lin_f9" else 8.0
             upper = origin + (dims - 1) * self.spacing
             distance = np.maximum(origin - loaded.coords, loaded.coords - upper).clip(min=0)
-            keep = np.einsum("ij,ij->i", distance, distance) <= 64.001
+            keep = np.einsum("ij,ij->i", distance, distance) <= cutoff * cutoff + 0.001
             if not np.any(keep):
-                raise ValueError("The search box is more than 8 Å from every receptor heavy atom")
+                raise ValueError(f"The search box is more than {cutoff:g} Å from every receptor heavy atom")
             if self._flex:
                 # Side chains can reach rigid atoms beyond the ligand grid.
                 keep[:] = True
+            if self._xbsh:
+                # Keep reference carbons for any retained receptor donor.
+                rec_sites = loaded.xbsh_sites
+                for idx in np.flatnonzero(keep):
+                    if rec_sites[idx, 0] >= 0:
+                        for col in (2, 3):
+                            ref = rec_sites[idx, col]
+                            if ref >= 0:
+                                keep[ref] = True
             coords, types = loaded.coords[keep], loaded.types[keep]
-            tiles, offsets, atom_ids = _tiles(coords, origin, dims, self.spacing)
+            tiles, offsets, atom_ids = _tiles(coords, origin, dims, self.spacing, cutoff=cutoff)
             self._tiles = cl.cltypes.make_int4(*tiles, int(np.prod(tiles)))
             self._receptor = self._read_buffer(_pack4(coords, types))
             self._tile_offsets = self._read_buffer(offsets)
             self._tile_atoms = self._read_buffer(atom_ids)
             if self._smina_solvation:
                 self._receptor_charges = (self._read_buffer(loaded.charges[keep]),)
+            elif self._xbsh:
+                remap = np.full(len(keep), -1, dtype=np.int32)
+                remap[keep] = np.arange(int(keep.sum()), dtype=np.int32)
+                compact = loaded.xbsh_sites[keep].copy()
+                for col in (2, 3):
+                    valid = compact[:, col] >= 0
+                    compact[valid, col] = remap[compact[valid, col]]
+                self._receptor_xbsh = (self._read_buffer(compact.ravel()),)
         self._map_count = len(MAP_TYPES) if self._autogrid else _N_TYPES
         if self._smina_solvation:
             self._map_count = SMINA_CHARGE_MAP + 1
+        elif scoring == "vinardo_smina":
+            self._map_count = VINARDO_SMINA_MAP_COUNT
+        elif scoring == "lin_f9":
+            self._map_count = LINF9_MAP_COUNT
         memory = int(np.prod(dims)) * self._map_count * np.dtype(np.float32).itemsize
         if memory > self.device.max_mem_alloc_size:
             raise ValueError("Receptor map allocation exceeds the device's allocation limit")
@@ -676,6 +729,17 @@ class DockingSession:
             self._autogrid.require(ligand.ad4.types)
         elif self.scoring in _SMINA_AFFINITY:
             ligand = prepare_smina(ligand, solvation=self._smina_solvation)
+        elif self.scoring == "vinardo_smina":
+            ligand = prepare_smina(ligand, solvation=False)
+            ligand = prepare_scorer_types(ligand, self.scoring)
+        elif self.scoring == "lin_f9":
+            ligand = prepare_scorer_types(ligand, self.scoring)
+        elif self._xbsh:
+            ligand = prepare_xbsh(ligand)
+        elif self._chi:
+            if ligand.chi is None or ligand.chi.scoring != self.scoring:
+                from .carbohydrate import perceive_chi
+                ligand = replace(ligand, chi=perceive_chi(ligand, self.scoring))
         if self._flex:
             ligand = join_ligand(ligand, self._flex)
         return ligand
@@ -686,7 +750,12 @@ class DockingSession:
             if self._flex:
                 return np.concatenate((ligand.ligand.ad4.types, self._flex_map_types))
             return ligand.ad4.types
-        types = ligand.smina.types if self._smina_solvation else ligand.types
+        if self._smina_solvation:
+            types = ligand.smina.types
+        elif ligand.scorer_types and self.scoring in ligand.scorer_types:
+            types = ligand.scorer_types[self.scoring]
+        else:
+            types = ligand.types
         if self._flex:
             types = types[:len(ligand.ligand.coords)]
         return types[types >= 0]
@@ -709,12 +778,31 @@ class DockingSession:
     def _ligand_buffers(self, ligand):
         """Upload one job's packed geometry, torsions, and scoring data."""
         arrays = _ligand_arrays(ligand, self.scoring)
-        return tuple(self._read_buffer(array) for array in arrays)
+        buffers = tuple(self._read_buffer(array) for array in arrays)
+        if self._chi:
+            terms = ligand.chi.terms
+            bounds = np.asarray([0, len(terms)], dtype=np.int32)
+            buffers = (*buffers, self._read_buffer(bounds), self._read_buffer(terms.ravel()))
+        return buffers
 
     def _batch_buffers(self, ligands):
         """Pack several ligands end to end. Job descriptors carry the offsets."""
         arrays = zip(*(_ligand_arrays(ligand, self.scoring) for ligand in ligands), strict=True)
-        return tuple(self._read_buffer(np.concatenate(parts)) for parts in arrays)
+        buffers = tuple(self._read_buffer(np.concatenate(parts)) for parts in arrays)
+        if self._chi:
+            bounds = []
+            parts = []
+            offset = 0
+            for ligand in ligands:
+                terms = ligand.chi.terms
+                bounds.extend((offset, len(terms)))
+                if len(terms):
+                    parts.append(terms.ravel())
+                offset += len(terms)
+            flat_terms = np.concatenate(parts) if parts else np.zeros(0, dtype=np.int32)
+            buffers = (*buffers, self._read_buffer(np.asarray(bounds, dtype=np.int32)),
+                       self._read_buffer(flat_terms))
+        return buffers
 
     def _relax(self, initial, ligand, buffers, iterations, rate, exact=False, *, coordinates=True):
         """Run one ligand's pose relaxation and optionally retain coordinates on the GPU."""
@@ -741,7 +829,7 @@ class DockingSession:
                 self.queue, (count * _WIDTH,), (_WIDTH,),
                 input_buffer, state_buffer, score_buffer, positions, *buffers, self._maps,
                 self._receptor, self._tile_offsets, self._tile_atoms, *self._receptor_charges,
-                *self._flex_buffers,
+                *self._receptor_xbsh, *self._flex_buffers,
                 self._origin, np.float32(1 / self.spacing), self._dims, self._tiles,
                 *topology, np.int32(iterations),
                 np.float32(rate), np.int32(exact), np.int32(offset)
@@ -807,7 +895,7 @@ class DockingSession:
                 self.queue, (count * _WIDTH, len(jobs)), (_WIDTH, 1),
                 input_buffer, state_buffer, score_buffer, positions, *buffers, self._maps,
                 self._receptor, self._tile_offsets, self._tile_atoms, *self._receptor_charges,
-                *self._flex_buffers,
+                *self._receptor_xbsh, *self._flex_buffers,
                 self._origin, np.float32(1 / self.spacing), self._dims, self._tiles,
                 np.int32(iterations), np.float32(rate), np.int32(exact), np.int32(offset), metadata
             ))
@@ -1164,7 +1252,12 @@ class DockingSession:
         state[0, :3] = ligand.pivot
         state[0, 6] = 1
         candidates = self._relax(state, ligand, self._ligand_buffers(ligand), 0, 0, exact=True)
-        return self._affinity(ligand, float(candidates.scores[0, 0]))
+        affinity = self._affinity(ligand, float(candidates.scores[0, 0]))
+        if self._chi:
+            from .carbohydrate import evaluate_chi
+            base = ligand.ligand if isinstance(ligand, FlexibleJob) else ligand
+            affinity += evaluate_chi(base.coords, base.chi)
+        return affinity
 
     def _affinity(self, ligand, inter, intra=0.0, best_intra=0.0):
         """Convert refined energies to a reported affinity for the active scorer."""
@@ -1176,6 +1269,13 @@ class DockingSession:
         if self.scoring in _SMINA_AFFINITY:
             rotor_weight, offset = _SMINA_AFFINITY[self.scoring]
             return energy + 0.02 * rotor_weight * ligand.smina.rotors ** 2 + offset
+        if self.scoring == "mvina":
+            return energy / (1.0 + 0.025722 * ligand.rotors)
+        if self.scoring == "vinardo_smina":
+            return energy / (1.0 + 0.02 * ligand.smina.rotors)
+        if self.scoring == "lin_f9":
+            n = ligand.rotors
+            return energy + 0.240385 * n + 0.02 * n * math.log(n + 1.0)
         return energy / ligand.normalization
 
     def _select_round_elites(self, candidates, heavy, count):
@@ -1231,11 +1331,33 @@ class DockingSession:
         """Cluster the refined candidates and report them as output modes."""
         elements = _ELEMENTS[ligand.types[heavy]]
         scores, coords = refined.scores, self._coordinates(refined)
+        ligand_atoms = len(ligand.ligand.coords) if self._flex else len(ligand.coords)
+        if self._chi:
+            from .carbohydrate import evaluate_chi
+            base = ligand.ligand if isinstance(ligand, FlexibleJob) else ligand
+            chi_vals = np.asarray(
+                [evaluate_chi(coords[i, :ligand_atoms, :3], base.chi) for i in range(len(scores))],
+                dtype=np.float64,
+            )
+            pure_intra = scores[:, 1].astype(np.float64) - chi_vals
+            best_idx = int(np.argmin(scores.sum(axis=1)))
+            best_intra = float(pure_intra[best_idx])
+            affinities = (scores[:, 0].astype(np.float64) + pure_intra - best_intra) / base.normalization + chi_vals
+            selected = _unique(affinities, coords, heavy, num_modes, 1.0, elements)
+            reference = coords[selected[0], heavy, :3]
+            poses = []
+            for index in selected:
+                inter = float(scores[index, 0])
+                intra = float(pure_intra[index])
+                lower, upper = _rmsd(reference, coords[index, heavy, :3], elements)
+                sidechains = coords[index, ligand_atoms:, :3].copy() if self._flex else None
+                poses.append(Pose(coords[index, :ligand_atoms, :3].copy(), float(affinities[index]),
+                                  inter, intra, lower, upper, flex_coords=sidechains))
+            return poses
         ranking = scores[:, 0] if self._autogrid else scores.sum(axis=1)
         selected = _unique(ranking, coords, heavy, num_modes, 1.0, elements)
         best_intra = float(scores[selected[0], 1])
         reference = coords[selected[0], heavy, :3]
-        ligand_atoms = len(ligand.ligand.coords) if self._flex else len(ligand.coords)
         poses = []
         for index in selected:
             inter, intra = map(float, scores[index])

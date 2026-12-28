@@ -29,6 +29,14 @@ _AD4_TYPE_INDEX = {kind: index for index, kind in enumerate(AD4_TYPES)}
 # with different solvation volumes. These IDs follow the 17 Shoal XS types.
 _SMINA_EXTRA_TYPES = {kind: index for index, kind in enumerate(("A", "Mg", "Mn", "Zn", "Ca", "Fe"), 17)}
 SMINA_CHARGE_MAP = 17 + len(_SMINA_EXTRA_TYPES)
+# smina's Vinardo variant distinguishes aromatic carbons (1.9 A, hydrophobic)
+# and SA sulfurs (2.0 A, hydrophobic).
+_VINARDO_SMINA_EXTRA_TYPES = {"A": 17, "SA": 18}
+VINARDO_SMINA_MAP_COUNT = 17 + len(_VINARDO_SMINA_EXTRA_TYPES)
+# Lin_F9 distinguishes SA (H-bond acceptor) and Zn, Ca, Fe, Mn (per-metal radii,
+# non-donor, Mbond).
+_LINF9_EXTRA_TYPES = {kind: index for index, kind in enumerate(("SA", "Zn", "Ca", "Fe", "Mn"), 17)}
+LINF9_MAP_COUNT = 17 + len(_LINF9_EXTRA_TYPES)
 
 MAX_ATOMS = 128
 MAX_TORSIONS = 32
@@ -36,11 +44,12 @@ MAX_TORSIONS = 32
 
 @dataclass
 class Receptor:
-    """Store receptor coordinates, scoring types, and optional partial charges."""
+    """Store receptor coordinates, scoring types, and optional partial charges or XB/SH sites."""
 
     coords: np.ndarray
     types: np.ndarray
     charges: np.ndarray | None = None
+    xbsh_sites: np.ndarray | None = None
 
 
 @dataclass
@@ -77,6 +86,10 @@ class Ligand:
     atom_lines: list[int]
     ad4: AD4Atoms | None = None
     smina: SminaAtoms | None = None
+    rotors: float = 0.0
+    scorer_types: dict[str, np.ndarray] | None = None
+    xbsh_sites: np.ndarray | None = None
+    chi: object | None = None
 
     def model(self, coords, number, affinity, rmsd_lower, rmsd_upper, *,
               cnn_score=None, cnn_affinity=None):
@@ -182,10 +195,26 @@ def _pdbqt_charges(records, scoring):
     return charges
 
 
+def _extra_types(types, kinds, mapping):
+    """Remap selected AutoDock atom kinds to scorer-specific type IDs."""
+    return np.asarray([mapping.get(kind, index)
+                       for kind, index in zip(kinds, types, strict=True)], dtype=np.int32)
+
+
 def _smina_types(types, kinds):
     """Apply smina's distinct aromatic-carbon and metal solvation types."""
-    return np.asarray([_SMINA_EXTRA_TYPES.get(kind, index)
-                       for kind, index in zip(kinds, types, strict=True)], dtype=np.int32)
+    return _extra_types(types, kinds, _SMINA_EXTRA_TYPES)
+
+
+def _scorer_type_map(scoring):
+    """Return the extra-type mapping for a scorer that extends the 17 XS types."""
+    if scoring == "dkoes_scoring":
+        return _SMINA_EXTRA_TYPES
+    if scoring == "vinardo_smina":
+        return _VINARDO_SMINA_EXTRA_TYPES
+    if scoring == "lin_f9":
+        return _LINF9_EXTRA_TYPES
+    return None
 
 
 def _read_rigid_atoms(path):
@@ -208,17 +237,73 @@ def _read_rigid_atoms(path):
     return np.asarray(coords, dtype=np.float32), kinds, records
 
 
-def read_receptor(path, *, smina_solvation=False):
-    """Prepare receptor heavy atoms and optional smina solvation data for map building."""
+def _xbsh_sites(kinds, bonds, heavy_mask=None):
+    """Perceive halogen (Cl/Br/I) and sulfur sigma-hole donors, acceptors, and C references.
+
+    Returns a flat int32 array of shape (len(selected), 4) with columns:
+    (donor_kind, acceptor_flag, ref0, ref1) where donor_kind is 0=Cl, 1=Br, 2=I,
+    3=S, or -1; acceptor_flag is 0=none, 1=OA/NA, 2=SA; and ref0/ref1 are
+    indices in the selected atom array (or -1).
+    """
+    n = len(kinds)
+    if heavy_mask is None:
+        index_map = np.arange(n, dtype=np.int32)
+        selected = range(n)
+    else:
+        index_map = np.full(n, -1, dtype=np.int32)
+        selected = np.flatnonzero(heavy_mask)
+        index_map[selected] = np.arange(len(selected), dtype=np.int32)
+    sites = np.full((len(selected), 4), -1, dtype=np.int32)
+    sites[:, 1] = 0
+    for out_idx, i in enumerate(selected):
+        kind = kinds[i]
+        if kind in {"OA", "NA"}:
+            sites[out_idx, 1] = 1
+        elif kind == "SA":
+            sites[out_idx, 1] = 2
+        if kind in {"Cl", "Br", "I"}:
+            refs = [j for j in sorted(bonds[i]) if kinds[j] in _CARBONS and index_map[j] >= 0]
+            if refs:
+                sites[out_idx, 0] = {"Cl": 0, "Br": 1, "I": 2}[kind]
+                sites[out_idx, 2] = int(index_map[refs[-1]])
+        elif kind in {"S", "SA"} and len(bonds[i]) == 2:
+            refs = [j for j in sorted(bonds[i]) if kinds[j] == "A" and index_map[j] >= 0]
+            if refs:
+                sites[out_idx, 0] = 3
+                sites[out_idx, 2] = int(index_map[refs[0]])
+                if len(refs) > 1:
+                    sites[out_idx, 3] = int(index_map[refs[1]])
+    return sites
+
+
+def prepare_xbsh(ligand):
+    """Attach halogen/sulfur sigma-hole site metadata to a parsed ligand."""
+    if ligand.xbsh_sites is not None:
+        return ligand
+    records = [ligand.lines[i] for i in ligand.atom_lines]
+    kinds = [_CANONICAL[line[77:].strip()] for line in records]
+    variable = _variable_distances(ligand.axes, ligand.affected)
+    bonds = _bonds(ligand.coords, kinds, variable, ligand.axes)
+    return replace(ligand, xbsh_sites=_xbsh_sites(kinds, bonds))
+
+
+def read_receptor(path, *, smina_solvation=False, scoring="vina"):
+    """Prepare receptor heavy atoms and optional scorer-specific data for map building."""
     coords, kinds, records = _read_rigid_atoms(path)
-    types = _types(kinds, _bonds(coords, kinds))
+    bonds = _bonds(coords, kinds)
+    types = _types(kinds, bonds)
     if not (types >= 0).any():
         raise ValueError(f"{path}: no receptor heavy atoms")
     heavy = types >= 0
-    if smina_solvation:
+    if smina_solvation or scoring == "dkoes_scoring":
         charges = _pdbqt_charges((line for line, enabled in zip(records, heavy, strict=True) if enabled),
                                  "dkoes_scoring")
         return Receptor(coords[heavy], _smina_types(types, kinds)[heavy], charges)
+    if scoring in {"vina_xb", "vinaSH", "vina_xbsh"}:
+        return Receptor(coords[heavy], types[heavy], xbsh_sites=_xbsh_sites(kinds, bonds, heavy))
+    mapping = _scorer_type_map(scoring)
+    if mapping is not None:
+        return Receptor(coords[heavy], _extra_types(types, kinds, mapping)[heavy])
     return Receptor(coords[heavy], types[heavy])
 
 
@@ -300,6 +385,21 @@ def prepare_smina(ligand, *, solvation):
         charges[heavy] = _pdbqt_charges(
             (line for line, enabled in zip(records, heavy, strict=True) if enabled), "dkoes_scoring")
     return replace(ligand, smina=SminaAtoms(rotors, types, charges))
+
+
+def prepare_scorer_types(ligand, scoring):
+    """Attach scorer-specific extended atom types without altering canonical XS types."""
+    mapping = _scorer_type_map(scoring)
+    if mapping is None:
+        return ligand
+    existing = ligand.scorer_types or {}
+    if scoring in existing:
+        return ligand
+    records = [ligand.lines[i] for i in ligand.atom_lines]
+    kinds = [_CANONICAL[line[77:].strip()] for line in records]
+    updated = dict(existing)
+    updated[scoring] = _extra_types(ligand.types, kinds, mapping)
+    return replace(ligand, scorer_types=updated)
 
 
 def read_ligand(path):
@@ -386,7 +486,7 @@ def _parse_torsion_tree(lines, path, *, require_torsdof=True):
     )
     pivot = coords[root].mean(axis=0)
     return Ligand(coords, types, axes, affected, peers, pivot,
-                  1.0 + 0.05846 * n_rotors, lines, atom_lines)
+                  1.0 + 0.05846 * n_rotors, lines, atom_lines, rotors=float(n_rotors))
 
 
 # The opt-in CUDA stream path alone needs the host library. Keep its ctypes

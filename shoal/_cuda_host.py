@@ -170,7 +170,8 @@ def _load(lib, chunk, stride):
         obj.axes = row["axes"][:t]
         obj.affected = row["affected"][:n*t].reshape(t, n)
         obj._atom_rows = row["lines"][:n]
-        obj.normalization = 1.0 + 0.05846 * (0.5 * int(row["rot2"]))
+        obj.rotors = 0.5 * int(row["rot2"])
+        obj.normalization = 1.0 + 0.05846 * obj.rotors
         offsets = row["offsets"][:n + 1]
         obj._fast_peers = row["mask"][:n], offsets, row["peers"][:int(offsets[-1])]
         obj._raw = text[j, :length].tobytes()

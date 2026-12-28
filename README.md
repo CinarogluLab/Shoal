@@ -190,22 +190,37 @@ These changes keep the scoring function and search budget fixed. The gains depen
 
 ## Choose a scoring function
 
-`--scoring` selects the function used for pose search and refinement. Use the same scoring function when comparing scores across compounds.
+**Vina is the default** in the CLI and Python API. Omit `--scoring` or pass `--scoring vina` for the standard search. Starting with v0.1.6, all 13 choices are built into the Windows, Linux and macOS bundles. Use `shoal --help` to see the options in your installed version. Names are case-sensitive.
+
+To try another function, add `--scoring NAME` to a regular docking command or pass `scoring="NAME"` to `DockingSession`. The same choices work on OpenCL and CUDA where available. Omit `--streams` when switching scorers. CUDA streaming is specialized for rigid, single-mode Vina screens. Other scoring functions use the regular GPU docking path and can have different runtimes. Compare scores only within one scoring function.
 
 | Value | Scoring function | Inputs |
 | --- | --- | --- |
 | `vina` | AutoDock Vina. This is the default. | Receptor PDBQT and box |
-| `vinardo` | Vinardo | Receptor PDBQT and box |
+| `vinardo` | Vinardo (AutoDock Vina 1.2.7 radii and typing) | Receptor PDBQT and box |
+| `vinardo_smina` | smina's Vinardo variant (aromatic `A` 1.9 Å and `SA` hydrophobic, smina rotor count) | Receptor PDBQT and box |
+| `mvina` | mVina re-fitted Vina contact and rotor weights | Receptor PDBQT and box |
+| `lin_f9` | Lin_F9 (8–12 Å `Gauss_61`/`Gauss_62` shell, `SA` acceptor, `Zn`/`Ca`/`Fe`/`Mn` metal bond and radii) | Receptor PDBQT and box |
 | `ad4` | AutoDock4 | AutoGrid4 maps |
 | `dkoes_scoring` | smina’s dkoes preset with charge-dependent solvation | Receptor PDBQT and box |
 | `dkoes_fast` | smina’s faster dkoes preset | Receptor PDBQT and box |
+| `vina_xb` | VinaXB directional halogen-bond (`Cl`/`Br`/`I` σ-hole) terms on top of Vina (rigid receptor) | Receptor PDBQT and box |
+| `vinaSH` | VinaSH directional sulfur σ-hole term on top of Vina (rigid receptor) | Receptor PDBQT and box |
+| `vina_xbsh` | Combined VinaXB halogen-bond and VinaSH sulfur σ-hole terms on top of Vina (rigid receptor) | Receptor PDBQT and box |
+| `vina_carb` | Vina-Carb carbohydrate CHI (φ/ψ/ω) torsional energies with BFMP ring classification | Receptor PDBQT and box |
+| `glycotorch` | GlycoTorch-Vina GAG-specific CHI (φ/ψ) torsional energies with Cremer-Pople ring classification | Receptor PDBQT and box |
 
 ```sh
 shoal --scoring vinardo --receptor receptor.pdbqt --config box.txt --ligand ligand.pdbqt --out vinardo_out.pdbqt
+shoal --scoring lin_f9 --receptor receptor.pdbqt --config box.txt --ligand ligand.pdbqt --out linf9_out.pdbqt
+shoal --scoring vina_xbsh --receptor receptor.pdbqt --config box.txt --ligand ligand.pdbqt --out xbsh_out.pdbqt
+shoal --scoring vina_carb --receptor receptor.pdbqt --config box.txt --ligand glycan.pdbqt --out carb_out.pdbqt
 shoal --scoring ad4 --maps receptor --ligand ligand.pdbqt --out ad4_out.pdbqt
 ```
 
 For `ad4`, pass the prefix of the affinity, electrostatic, and desolvation map files. In the example these include `receptor.C.map`, `receptor.e.map`, and `receptor.d.map`. The maps specify the box and grid spacing. Include maps for all atom types used in the run.
+
+`vina_xb`, `vinaSH`, and `vina_xbsh` require a rigid receptor (they do not support `--flex`). For `vina_carb` and `glycotorch`, preserve the PDBQT atom names, residue identifiers and rotatable glycosidic bonds. Recognized linkages contribute torsion energies during candidate selection and ranking. The local gradient uses the underlying Vina terms. Ligands without recognized linkages use Vina scoring.
 
 Vina weights can be overridden with `--vina-weights GAUSS1 GAUSS2 REPULSION HYDROPHOBIC HBOND`. The CLI also supports optional GNINA reranking after a Shoal search. Install [GNINA](https://github.com/gnina/gnina) separately. Add `--gnina-rescore` for the executable on `PATH` or `--gnina-rescore /path/to/gnina`. Set `--gnina-model MODEL` to choose a model and supply `--gnina-receptor PATH` when starting from AutoGrid maps. GNINA ranks retained poses by CNNscore. Shoal still generates and optimizes them with `--scoring`.
 

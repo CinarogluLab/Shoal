@@ -7,8 +7,8 @@ import numpy as np
 
 from .structure import (
     AD4Atoms, Ligand, Receptor, SminaAtoms, _ad4_types, _atom, _bond_neighborhood,
-    _bonds, _coordinate_lines, _parse_torsion_tree, _pdbqt_charges, _read_rigid_atoms,
-    _smina_types, _types, _variable_distances,
+    _bonds, _coordinate_lines, _extra_types, _parse_torsion_tree, _pdbqt_charges,
+    _read_rigid_atoms, _scorer_type_map, _types, _variable_distances,
 )
 
 MAX_FLEX_ATOMS = 256
@@ -49,6 +49,8 @@ class FlexibleJob:
     peers: list[list[int]]
     smina: SminaAtoms | None
     ad4: AD4Atoms | None
+    scorer_types: dict[str, np.ndarray] | None = None
+    chi: object | None = None
 
     @property
     def pivot(self):
@@ -129,8 +131,9 @@ def read_flexible_receptor(rigid_path, flex_path, *, scoring="vina"):
     coords = np.concatenate((rigid_xyz, flex_xyz))
     bonds = _bonds(coords, kinds, axes=axes + rigid_count)
     types = _types(kinds, bonds)
-    if smina_solvation:
-        types = _smina_types(types, kinds)
+    mapping = _scorer_type_map(scoring)
+    if mapping is not None:
+        types = _extra_types(types, kinds, mapping)
     rigid_types, flex_types = types[:rigid_count], types[rigid_count:]
     rigid_heavy, flex_heavy = rigid_types >= 0, flex_types >= 0
     if (not ad4 and not rigid_heavy.any()) or not (movable & flex_heavy).any():
@@ -169,7 +172,8 @@ def read_flexible_receptor(rigid_path, flex_path, *, scoring="vina"):
         # distances between their pivots and the final atom.
         pivots = flex_xyz[axes[affected[:, atom], 0]]
         reach = np.linalg.norm(np.diff(np.vstack((pivots, flex_xyz[atom])), axis=0), axis=1).sum()
-        near = np.linalg.norm(rigid.coords - pivots[0], axis=1) <= reach + 8.001
+        cutoff = 12.0 if scoring == "lin_f9" else 8.0
+        near = np.linalg.norm(rigid.coords - pivots[0], axis=1) <= reach + cutoff + 0.001
         neighbors.append([j for j in np.flatnonzero(near) if heavy_indices[j] not in excluded])
     return FlexibleReceptor(rigid, lines, atom_lines, flex_xyz, flex_types, axes, affected,
                            peers, neighbors, flex_charges, ad4_types)
@@ -203,6 +207,13 @@ def join_ligand(ligand, receptor):
     elif receptor.charges is not None:
         smina = replace(smina, types=np.concatenate((smina.types, receptor.types)),
                         charges=np.concatenate((smina.charges, receptor.charges)))
+    scorer_types = None
+    if ligand.scorer_types:
+        scorer_types = {
+            name: np.concatenate((values, receptor.types))
+            for name, values in ligand.scorer_types.items()
+        }
     return FlexibleJob(ligand, receptor, np.concatenate((ligand.coords, receptor.coords)),
                        np.concatenate((ligand.types, receptor.types)),
-                       np.concatenate((ligand.axes, receptor.axes + atoms)), affected, peers, smina, ad4_atoms)
+                       np.concatenate((ligand.axes, receptor.axes + atoms)), affected, peers,
+                       smina, ad4_atoms, scorer_types, ligand.chi)

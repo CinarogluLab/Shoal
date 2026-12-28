@@ -100,7 +100,12 @@ def main():
     if system == "macos":
         shutil.copyfile(ROOT / "licenses" / "ocl_icd_wrapper_apple.txt",
                         bundle / "LICENSE-Apple-OpenCL-bridge.txt")
-    subprocess.run([str(bundle / executable), "--help"], check=True, stdout=subprocess.DEVNULL)
+    # Check the actual frozen CLI against this checkout, even on GPU-free runners.
+    sys.path.insert(0, str(ROOT))
+    from shoal.engine import SCORING_FUNCTIONS
+    help_text = subprocess.check_output([str(bundle / executable), "--help"], text=True)
+    if "{" + ",".join(SCORING_FUNCTIONS) + "}" not in "".join(help_text.split()):
+        raise RuntimeError("The frozen CLI is missing scoring choices")
     subprocess.run([str(bundle / executable), "autotune", "--help"], check=True, stdout=subprocess.DEVNULL)
     subprocess.run([str(bundle / executable), "--version"], check=True)
     print(bundle / executable)
