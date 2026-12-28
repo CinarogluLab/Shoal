@@ -186,9 +186,11 @@ inline float2 contact(float r, int t1, int t2) {
 }
 
 #if defined(SHOAL_CUDA_PIPELINE) && MAX_ATOMS <= WIDTH
+#define SHOAL_PAIR_MASKS
+#endif
+#if defined(SHOAL_PAIR_MASKS) || defined(SHOAL_PACKED_CONTACTS)
 // In this rigid Vina specialization every atom owns a lane. Cache the radii
 // and contact predicates once per pose, keeping contact()'s arithmetic order.
-#define SHOAL_PAIR_MASKS
 inline float2 pair_meta(float r, float ri, float rj, int hyd, int hb) {
     float d = r - ri - rj;
     float overlap = fmin(d, 0.0f);
@@ -202,12 +204,12 @@ inline float2 pair_meta(float r, float ri, float rj, int hyd, int hb) {
     const float hydrophobic_good = 0.5f, hydrophobic_bad = 1.5f;
     const float hydrophobic_weight = VINA_HYDROPHOBIC;
     const float hbond_good = -0.7f, hbond_weight = VINA_HBOND;
-    if (hyd) {
+    if (hyd && d < hydrophobic_bad) {
         float span = hydrophobic_bad - hydrophobic_good;
         result.x += hydrophobic_weight * clamp((hydrophobic_bad - d) / span, 0.0f, 1.0f);
         if (d > hydrophobic_good && d < hydrophobic_bad) result.y -= hydrophobic_weight / span;
     }
-    if (hb) {
+    if (hb && d < 0.0f) {
         result.x += hbond_weight * clamp(d / hbond_good, 0.0f, 1.0f);
         if (d > hbond_good && d < 0.0f) result.y += hbond_weight / hbond_good;
     }
@@ -868,20 +870,39 @@ inline float4 receptor_gradient(
     float3 lower = origin.xyz;
     float3 upper = lower + convert_float3(dims.xyz - 1) / inverse_spacing;
     float3 boundary = clamp(point, lower, upper);
-    int3 cell = min(convert_int3((boundary - lower) * (inverse_spacing / TILE)),
+    // Map construction still uses TILE. Streaming can supply a finer list for refinement.
+#ifdef SHOAL_PACKED_CONTACTS
+    const float tile_width = SHOAL_CONTACT_WIDTH;
+#else
+    const float tile_width = TILE;
+#endif
+    int3 cell = min(convert_int3((boundary - lower) * (inverse_spacing / tile_width)),
                     tiles.xyz - 1);
     int tile = index3(cell, tiles.xyz);
     float4 result = (float4)(0);
     // Tile contacts are chosen for the box. For a point outside the box,
     // evaluate on its boundary and add a differentiable wall.
     for (int j = tile_offsets[tile]; j < tile_offsets[tile + 1]; ++j) {
+#ifdef SHOAL_PACKED_CONTACTS
+        float4 atom = ((const float4*)tile_atoms)[j];
+#else
         int index = tile_atoms[j];
         float4 atom = receptor[index];
+#endif
         float3 delta = boundary - atom.xyz;
         float r2 = dot(delta, delta);
         if (r2 < CUTOFF2) {
             float r = sqrt(fmax(r2, 1e-12f));
+#ifdef SHOAL_PACKED_CONTACTS
+            // Decode the radius exactly. Bits 25..27 encode compatible contact types.
+            uint word = as_uint(atom.w);
+            float radius = __uint_as_float(0x3f000000u + (word & 0x1ffffffu));
+            int flags = word >> 25;
+            int matches = (hydrophobic(type) + 4 * donor(type) + 2 * acceptor(type)) & flags;
+            float2 value = pair_meta(r, RADII[type], radius, matches & 1, matches & 6);
+#else
             float2 value = contact(r, type, (int)atom.w);
+#endif
 #ifdef SHOAL_DKOES_SCORING
             value += dkoes_solvation(r, type, (int)atom.w, charge, receptor_charges[index]);
 #endif

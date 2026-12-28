@@ -30,6 +30,14 @@ def _prime_cuda(held):
         return
 
 
+def _load_driver():
+    """Overlap driver imports with CLI initialization. Normal validation reports errors."""
+    try:
+        from . import _cuda_backend  # noqa: F401
+    except (ImportError, OSError):
+        pass
+
+
 def main(argv=None):
     """Invoke the parser; startup work is optional and never selects a different device."""
     args = sys.argv[1:] if argv is None else list(argv)
@@ -43,12 +51,18 @@ def main(argv=None):
 
         startup = threading.Thread(target=_prime_cuda, args=(held,))
         startup.start()
+        loader = threading.Thread(target=_load_driver)
+        loader.start()
+        from . import _prefetch
+        _prefetch.start(args)
     try:
         from .cli import main as command
 
         return command(args)
     finally:
         if startup is not None:
+            loader.join()
+            _prefetch.close()
             startup.join()
         for release, device in held:
             release(device)

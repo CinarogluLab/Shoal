@@ -11,7 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 
-import pyopencl as cl
+from . import _opencl as cl
 
 from . import _MAX_STREAMS, __version__
 from .autogrid import AutoGrid
@@ -126,6 +126,7 @@ def _parser(*, tuning=False):
         outputs.add_argument("--out-dir", type=Path,
                              help="directory for <ligand>_out.pdbqt files (library default: ./docked)")
         inputs.add_argument("--summary", type=Path, help="score CSV path (library default: <out-dir>/scores.csv)")
+        inputs.add_argument("--quiet", action="store_true", help="suppress per-ligand progress messages")
         inputs.add_argument("--overwrite", action="store_true", help="replace existing pose and score files")
 
     scoring = parser.add_argument_group("Scoring")
@@ -244,13 +245,14 @@ def _run_workers(args, center, size, shards, search, candidate_modes, gnina, rep
             child.close()
 
 
-def _open_session(args, center, size, *, map_storage=None):
+def _open_session(args, center, size, *, map_storage=None, stream_contacts=False):
     """Create a worker or map builder with the same scoring and grid settings."""
     return DockingSession(args.receptor, center, size, args.spacing, args.device,
                           shapes=not args.no_shapes,
                           sort_batches=not args.no_sort_batches, warp_reduce=args.warp_reduce,
                           scoring=args.scoring, vina_weights=args.vina_weights, maps=args.maps,
-                          flex=args.flex, backend=args.backend, _map_storage=map_storage)
+                          flex=args.flex, backend=args.backend, _map_storage=map_storage,
+                          _stream_contacts=stream_contacts)
 
 
 @contextmanager

@@ -280,6 +280,12 @@ def _draw_table(rng, starts, center, size, torsions, history):
     return table
 
 
+def _full_grid(shape, counts, limit, exact):
+    """The block-cooperative grid kernel requires eight live poses per block."""
+    return (not exact and shape in ((32, 8), (48, 12)) and max(counts) <= limit
+            and all(count % 8 == 0 for count in counts))
+
+
 class _Lane(DockingSession):
     """An isolated set of mutable state for one in-flight group at a time."""
 
@@ -290,8 +296,16 @@ class _Lane(DockingSession):
         self.context = context
         self.queue = self._api.CommandQueue(context)
         self._build_options = [*session._build_options, "-DSHOAL_CUDA_PIPELINE"]
+        # Use a private source variant. The session and the largest shape
+        # always take the original index lists, including on other streams.
+        if self._stream_contacts is not None and (search.starts, search.steps) == (512, 60):
+            self._source = ("#define SHOAL_PACKED_CONTACTS\n#define SHOAL_CONTACT_WIDTH 4.0f\n"
+                            + self._source)
+        else:
+            self._stream_contacts = None
         self._programs = programs
         self._kernels = {}
+        self._grid_kernels = {}
         # The shape-independent pipeline kernels live in a specialized module.
         self._kernels_for(_SHAPES[0])
         self.program = copy(programs[_SHAPES[0]])
@@ -434,12 +448,21 @@ class _Lane(DockingSession):
         steps = self.search.refine_steps if exact else self.search.steps
         limit = _MAX_POSES // len(jobs)
         longest = max(counts)
+        tiles = self._tile_offsets, self._tile_atoms, self._tiles
+        if self._stream_contacts is not None and shape != _SHAPES[-1]:
+            tiles = self._stream_contacts
+            if _full_grid(shape, counts, limit, exact):
+                # Bind on this lane only. Kernel argument packs are mutable.
+                relax = self._grid_kernels.get(shape)
+                if relax is None:
+                    relax = self._api.Kernel(self._programs[shape], "relax_grid")
+                    self._grid_kernels[shape] = relax
         for start in range(0, longest, limit):
             size = min(limit, longest - start)
             relax(self.queue, (size * _WIDTH, len(jobs)), (_WIDTH, 1),
                   initial, state, scores, positions, *buffers, self._maps, self._receptor,
-                  self._tile_offsets, self._tile_atoms, self._origin, np.float32(1 / self.spacing),
-                  self._dims, self._tiles, np.int32(steps), np.float32(rate), np.int32(exact),
+                  tiles[0], tiles[1], self._origin, np.float32(1 / self.spacing),
+                  self._dims, tiles[2], np.int32(steps), np.float32(rate), np.int32(exact),
                   np.int32(start), metadata)
         return jobs, metadata, state, scores, positions
 

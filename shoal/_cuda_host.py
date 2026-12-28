@@ -40,7 +40,11 @@ _RECORD = np.dtype([
 
 def supported_platform():
     """Match the host build targets even when validating a direct pipeline call."""
-    return (sys.platform in ("win32", "linux") and ct.sizeof(ct.c_void_p) == 8
+    if sys.platform == "win32":
+        # Test the interpreter ABI, avoiding a WMI query on Windows startup.
+        import sysconfig
+        return ct.sizeof(ct.c_void_p) == 8 and sysconfig.get_platform() == "win-amd64"
+    return (sys.platform == "linux" and ct.sizeof(ct.c_void_p) == 8
             and platform.machine().lower() in ("amd64", "x86_64"))
 
 

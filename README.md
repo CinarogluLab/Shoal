@@ -164,6 +164,10 @@ shoal --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config
 
 In a separate RTX 4090 benchmark, three streams with a batch cap of 64 screened 100,000 prepared ZINC ligands against 2BM2 at a median **2,469 ligands/s** over three runs. This includes reading the prepared files and writing poses. Rates depend on molecular complexity, GPU, host CPU and storage.
 
+At **512 starts and 60 steps**, streamed rigid Vina screens on supported NVIDIA GPUs automatically use a dedicated refinement path. It groups similar atom-pair work across eight poses, reuses rotation axes during grid refinement and stores nearby receptor atoms together for the final pass. Larger ligands and partial batches use compatible kernels as needed. The command still writes one result per ligand and preserves the original CSV order. Add `--quiet` to suppress per-ligand progress messages on large screens.
+
+The stream tuner exercises the same path as a regular CLI screen. Retune when you change the GPU, receptor, ligand mix, search budget or storage. A larger stream count can increase memory use without improving throughput. For implementation details and a reproducible comparison, see [CUDA refinement](docs/cuda-refinement.md).
+
 ### Practical tips for large screens
 
 - **Confirm the recommendation.** Time the top configurations on a larger sample with the same output settings. Compare completed ligands per second and check `scores.csv` for failures. If two settings perform similarly, choose the one that uses less memory.

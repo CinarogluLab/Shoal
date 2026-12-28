@@ -65,6 +65,9 @@ def main():
             "--specpath", build, "--add-data", f"{ROOT / 'shoal' / 'docking.cl'}:shoal",
             "--add-data", f"{ROOT / 'shoal' / 'cuda_vectors.cuh'}:shoal",
             "--add-data", f"{ROOT / 'shoal' / 'survivors.cuh'}:shoal",
+            "--add-data", f"{ROOT / 'shoal' / 'stream_refine.cuh'}:shoal",
+            "--add-data", f"{ROOT / 'shoal' / 'receptor_bonds.cuh'}:shoal",
+            "--add-data", f"{ROOT / 'shoal' / 'receptor_tiles.cuh'}:shoal",
             "--collect-all", "pyopencl", "--exclude-module", "cuda",
         ]
         if host is not None:
@@ -85,7 +88,8 @@ def main():
     if host is not None and not (bundle / "_internal" / "native" / "build" / host.name).is_file():
         raise RuntimeError("Missing CUDA streaming helper in native bundle")
     # The help and version commands do not load the runtime-compiled GPU sources.
-    for kernel in ("docking.cl", "cuda_vectors.cuh", "survivors.cuh"):
+    for kernel in ("docking.cl", "cuda_vectors.cuh", "survivors.cuh", "stream_refine.cuh",
+                   "receptor_bonds.cuh", "receptor_tiles.cuh"):
         if (bundle / "_internal" / "shoal" / kernel).read_bytes() != (ROOT / "shoal" / kernel).read_bytes():
             raise RuntimeError(f"Incorrect GPU kernel in native bundle: {kernel}")
     executable = "shoal.exe" if system == "windows" else "shoal"

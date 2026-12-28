@@ -9,7 +9,7 @@ import time
 from typing import Literal
 
 import numpy as np
-import pyopencl as cl
+from . import _opencl as cl
 
 from .autogrid import AutoGrid, MAP_TYPES
 from .flexible import (
@@ -292,14 +292,20 @@ def _xyz(value, label):
     return data
 
 
-def _tiles(receptor, origin, dims, spacing, cutoff=8.0):
-    """Pack receptor atom indices that may contact any point in each grid tile."""
-    counts = (dims + _TILE - 1) // _TILE
+def _tile_bounds(origin, dims, spacing, width):
+    """Return identical bounds for the host and CUDA tile builders."""
+    counts = (dims + width - 1) // width
     z, y, x = np.indices(tuple(counts[::-1]), dtype=np.int32)
-    starts = np.column_stack((x.ravel(), y.ravel(), z.ravel())) * _TILE
+    starts = np.column_stack((x.ravel(), y.ravel(), z.ravel())) * width
     lo = origin + (starts * spacing).astype(np.float32)
     # Include the interval to the next tile for continuous-coordinate scoring.
-    hi = origin + (np.minimum(starts + _TILE, dims - 1) * spacing).astype(np.float32)
+    hi = origin + (np.minimum(starts + width, dims - 1) * spacing).astype(np.float32)
+    return counts, lo, hi
+
+
+def _tiles(receptor, origin, dims, spacing, cutoff=8.0):
+    """Pack receptor atom indices that may contact any point in each grid tile."""
+    counts, lo, hi = _tile_bounds(origin, dims, spacing, _TILE)
     cutoff2 = cutoff * cutoff + 0.001
     offsets = [0]
     indices = []
@@ -431,7 +437,7 @@ class DockingSession:
     def __init__(self, receptor=None, center=None, size=None, spacing=None, device=None, *,
                  kernel_variant="ranked", profile=False, shapes=True, sort_batches=True,
                  batched_select=True, warp_reduce=False, scoring="vina", vina_weights=None,
-                 maps=None, flex=None, backend="opencl", _map_storage=None):
+                 maps=None, flex=None, backend="opencl", _map_storage=None, _stream_contacts=False):
         """Validate inputs and initialize the GPU program, receptor buffers, and maps."""
         start = time.perf_counter()
         self._api = _compute_api(backend)
@@ -481,9 +487,13 @@ class DockingSession:
         dims = cells.astype(np.int32) + 1
         self.spacing = np.float32(spacing)
         origin = self.center - (dims - 1).astype(np.float32) * self.spacing / 2
-        self._origin = cl.cltypes.make_float4(*origin, 0.0)
-        self._dims = cl.cltypes.make_int4(*dims, int(np.prod(dims)))
+        self._origin = self._api.cltypes.make_float4(*origin, 0.0)
+        self._dims = self._api.cltypes.make_int4(*dims, int(np.prod(dims)))
         self.device = _device(device, backend)
+        self._stream_contacts = None
+        packed = (_stream_contacts and backend == "cuda" and scoring == "vina"
+                  and flex is None and vina_weights is None and warp_reduce
+                  and int(self.device.architecture[3:]) >= 70)
         if self.device.max_work_group_size < _TILE_LANES:
             raise ValueError(f"{self.device.name} cannot run {_TILE_LANES}-lane grid workgroups")
         if kernel_variant not in _VARIANTS:
@@ -541,7 +551,7 @@ class DockingSession:
         self._flex_buffers = ()
         if self._autogrid:
             # The AD4 kernel uses interactions from the supplied grids.
-            self._tiles = cl.cltypes.make_int4(0, 0, 0, 0)
+            self._tiles = self._api.cltypes.make_int4(0, 0, 0, 0)
             self._receptor = self._tile_offsets = self._tile_atoms = None
             if flex is not None:
                 self._flex = read_flexible_receptor(None, flex, scoring=scoring)
@@ -557,6 +567,9 @@ class DockingSession:
                 offsets = np.cumsum([0, *(len(row) for row in rows)], dtype=np.int32)
                 partners = np.asarray([atom for row in rows for atom in row], dtype=np.int32)
                 self._flex_buffers = (self._read_buffer(offsets), self._read_buffer(partners))
+            elif packed:
+                from . import _cuda_receptor
+                loaded = _cuda_receptor.read_receptor(self, receptor)
             else:
                 loaded = read_receptor(receptor, smina_solvation=self._smina_solvation,
                                        scoring=scoring)
@@ -579,11 +592,17 @@ class DockingSession:
                             if ref >= 0:
                                 keep[ref] = True
             coords, types = loaded.coords[keep], loaded.types[keep]
-            tiles, offsets, atom_ids = _tiles(coords, origin, dims, self.spacing, cutoff=cutoff)
-            self._tiles = cl.cltypes.make_int4(*tiles, int(np.prod(tiles)))
             self._receptor = self._read_buffer(_pack4(coords, types))
-            self._tile_offsets = self._read_buffer(offsets)
-            self._tile_atoms = self._read_buffer(atom_ids)
+            if packed:
+                regular, direct = _cuda_receptor.build_tiles(self, coords, types, origin, dims, self.spacing)
+                tiles, self._tile_offsets, self._tile_atoms = regular
+                fine, offsets, records = direct
+                self._stream_contacts = (offsets, records, self._api.cltypes.make_int4(*fine, int(np.prod(fine))))
+            else:
+                tiles, offsets, atom_ids = _tiles(coords, origin, dims, self.spacing, cutoff=cutoff)
+                self._tile_offsets = self._read_buffer(offsets)
+                self._tile_atoms = self._read_buffer(atom_ids)
+            self._tiles = self._api.cltypes.make_int4(*tiles, int(np.prod(tiles)))
             if self._smina_solvation:
                 self._receptor_charges = (self._read_buffer(loaded.charges[keep]),)
             elif self._xbsh:
@@ -604,7 +623,7 @@ class DockingSession:
         memory = int(np.prod(dims)) * self._map_count * np.dtype(np.float32).itemsize
         if memory > self.device.max_mem_alloc_size:
             raise ValueError("Receptor map allocation exceeds the device's allocation limit")
-        self._maps = (self._api.Buffer(self.context, cl.mem_flags.READ_WRITE, size=memory)
+        self._maps = (self._api.Buffer(self.context, self._api.mem_flags.READ_WRITE, size=memory)
                       if _map_storage is None else _map_storage(self, memory))
         self._mapped = set()
         self.setup_seconds = {"context_and_program": compiled - start,
@@ -651,7 +670,7 @@ class DockingSession:
         array = np.ascontiguousarray(array)
         if not array.size:
             array = np.zeros(1, dtype=array.dtype)
-        return self._api.Buffer(self.context, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
+        return self._api.Buffer(self.context, self._api.mem_flags.READ_ONLY | self._api.mem_flags.COPY_HOST_PTR,
                          hostbuf=array)
 
     def _record_event(self, phase, event):
@@ -673,7 +692,7 @@ class DockingSession:
         elif self._smina_solvation:
             requested.add(SMINA_CHARGE_MAP)
         missing = sorted(requested - self._mapped)
-        if missing and self._maps.flags & cl.mem_flags.READ_ONLY:
+        if missing and self._maps.flags & self._api.mem_flags.READ_ONLY:
             raise RuntimeError("A required atom type is missing from the shared receptor maps")
         if self._autogrid:
             for index in missing:
@@ -810,9 +829,9 @@ class DockingSession:
         scores = np.empty((len(initial), 2), dtype=np.float32)
         atoms = len(ligand.coords)
         input_buffer = self._read_buffer(initial)
-        state_buffer = self._api.Buffer(self.context, cl.mem_flags.WRITE_ONLY, size=states.nbytes)
-        score_buffer = self._api.Buffer(self.context, cl.mem_flags.WRITE_ONLY, size=scores.nbytes)
-        positions = (self._api.Buffer(self.context, cl.mem_flags.READ_WRITE, size=len(initial) * atoms * 16)
+        state_buffer = self._api.Buffer(self.context, self._api.mem_flags.WRITE_ONLY, size=states.nbytes)
+        score_buffer = self._api.Buffer(self.context, self._api.mem_flags.WRITE_ONLY, size=scores.nbytes)
+        positions = (self._api.Buffer(self.context, self._api.mem_flags.READ_WRITE, size=len(initial) * atoms * 16)
                      if coordinates else None)
 
         # Limit each launch on display GPUs. Chunks write disjoint slices of
@@ -874,9 +893,9 @@ class DockingSession:
         states = np.empty(states_so_far, dtype=np.float32)
         scores = np.empty((poses_so_far, 2), dtype=np.float32)
         input_buffer = self._read_buffer(np.concatenate([state.ravel() for state in initials]))
-        state_buffer = self._api.Buffer(self.context, cl.mem_flags.WRITE_ONLY, size=states.nbytes)
-        score_buffer = self._api.Buffer(self.context, cl.mem_flags.WRITE_ONLY, size=scores.nbytes)
-        positions = (self._api.Buffer(self.context, cl.mem_flags.READ_WRITE, size=coords_so_far * 16)
+        state_buffer = self._api.Buffer(self.context, self._api.mem_flags.WRITE_ONLY, size=states.nbytes)
+        score_buffer = self._api.Buffer(self.context, self._api.mem_flags.WRITE_ONLY, size=scores.nbytes)
+        positions = (self._api.Buffer(self.context, self._api.mem_flags.READ_WRITE, size=coords_so_far * 16)
                      if coordinates else None)
         metadata = self._read_buffer(np.asarray(jobs, dtype=np.int32))
 
@@ -946,7 +965,7 @@ class DockingSession:
         result = np.empty((n, stride), dtype=np.int32)
         def scratch(size):
             """Allocate a stream-ordered CUDA scratch buffer."""
-            return self._api.Buffer(self.context, cl.mem_flags.READ_WRITE, size=size)
+            return self._api.Buffer(self.context, self._api.mem_flags.READ_WRITE, size=size)
         packet = scratch(result.nbytes)
         order = scratch(n * 2048 * 4)
         masks = scratch(n * (384 + target) * 12 * 8)
@@ -1059,7 +1078,7 @@ class DockingSession:
             current = order[start:start + _CLUSTER_WINDOW]
             previous = len(chosen)
             flags = np.empty((len(current), previous + len(current)), dtype=np.uint8)
-            output = self._api.Buffer(self.context, cl.mem_flags.WRITE_ONLY, size=flags.nbytes)
+            output = self._api.Buffer(self.context, self._api.mem_flags.WRITE_ONLY, size=flags.nbytes)
             event = self._cluster_kernel(
                 self.queue, (flags.shape[1], flags.shape[0]), None,
                 candidates.positions, heavy_buffer, order_buffer,
@@ -1100,11 +1119,11 @@ class DockingSession:
         """Sort pose scores on the device, breaking ties by original pose index."""
         blocks = 1 << ((len(scores) - 1) // _RANK_BLOCK).bit_length()
         padded = blocks * _RANK_BLOCK
-        first = self._api.Buffer(self.context, cl.mem_flags.READ_WRITE, size=padded * 8)
+        first = self._api.Buffer(self.context, self._api.mem_flags.READ_WRITE, size=padded * 8)
         events = [self._rank_blocks(self.queue, (blocks * _RANK_LANES,), (_RANK_LANES,),
                                     self._read_buffer(scores), first, np.int32(len(scores)))]
         if blocks > 1:
-            second = self._api.Buffer(self.context, cl.mem_flags.READ_WRITE, size=padded * 8)
+            second = self._api.Buffer(self.context, self._api.mem_flags.READ_WRITE, size=padded * 8)
             width = _RANK_BLOCK
             while width < padded:
                 events.append(self._merge_ranks(self.queue, (padded,), None, first, second,
@@ -1118,7 +1137,7 @@ class DockingSession:
         """Enqueue one window of comparisons and its ordered walk, without waiting."""
         words = (rows + 31) // 32
         pivots = (rows + count + 3) // 4 * 4
-        conflicts = self._api.Buffer(self.context, cl.mem_flags.READ_WRITE, size=pivots * words * 8)
+        conflicts = self._api.Buffer(self.context, self._api.mem_flags.READ_WRITE, size=pivots * words * 8)
         return (
             self._compare_poses(
                 self.queue, (words * 32, pivots), (32, 4), candidates.positions, heavy_buffer,
@@ -1150,7 +1169,7 @@ class DockingSession:
 
         stride = count + 2
         selected = np.zeros((len(batch), stride), dtype=np.int32)
-        selection = self._api.Buffer(self.context, cl.mem_flags.READ_WRITE | cl.mem_flags.COPY_HOST_PTR,
+        selection = self._api.Buffer(self.context, self._api.mem_flags.READ_WRITE | self._api.mem_flags.COPY_HOST_PTR,
                               hostbuf=selected)
         state, events = [], []
         for job, mask in enumerate(heavy):
@@ -1217,7 +1236,7 @@ class DockingSession:
         tolerance = np.float32(1e-4 * cutoff)
         selected = np.zeros(count + 2, dtype=np.int32)
         selected_buffer = self._api.Buffer(
-            self.context, cl.mem_flags.READ_WRITE | cl.mem_flags.COPY_HOST_PTR, hostbuf=selected
+            self.context, self._api.mem_flags.READ_WRITE | self._api.mem_flags.COPY_HOST_PTR, hostbuf=selected
         )
         selection_events = []
         start = 0
