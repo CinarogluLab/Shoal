@@ -28,6 +28,6 @@ if __name__ == "__main__":
         # Make the relocated bridge visible to PyOpenCL's ICD loader.
         bridge = Path(sys._MEIPASS) / "libocl_icd_wrapper_apple.dylib"
         os.environ.setdefault("OCL_ICD_FILENAMES", str(bridge))
-    from shoal.cli import main
+    from shoal.__main__ import main
 
     raise SystemExit(main())

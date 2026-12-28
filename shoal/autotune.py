@@ -1,58 +1,134 @@
 """Measure the batch settings of an explicitly requested ligand-screen pilot."""
 
-from argparse import Namespace
+from argparse import BooleanOptionalAction, Namespace
+from contextlib import contextmanager, nullcontext
+import csv
+from functools import partial
 from itertools import product
 import json
+from math import isfinite
 from pathlib import Path
 from random import Random
+from shutil import rmtree
 from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import pyopencl as cl
 
-from . import __version__
-from .cli import _dispatch, _ligand_paths, _log, _worker_shards
+from . import _MAX_STREAMS, __version__, cli
+from .cli import _SCORE_COLUMNS, _dispatch, _ligand_paths, _log, _worker_shards
 from .engine import _device
 from .output import open_output
+
+
+_CONTROL = (1, 64, 0)  # workers, batch, streams
+_STREAM_BATCHES = (16, 32, 64)
+_WORKER_BATCHES = (8, 16, 32)
+_WORKER_COUNTS = (1, 4, 7, 10, 12)
 
 
 def add_options(parser):
     """Add calibration options to the opt-in CLI parser."""
     group = parser.add_argument_group("Batch calibration")
-    group.add_argument("--sample-size", type=int, default=1024,
-                       help="maximum ligands sampled per trial (default: %(default)s)")
-    group.add_argument("--worker-counts", type=int, nargs="+", default=(1, 4, 7, 10, 12),
-                       help="candidate concurrent process counts (default: 1 4 7 10 12)")
-    group.add_argument("--batch-sizes", type=int, nargs="+", default=(8, 16, 32),
-                       help="candidate ligands per batch (default: 8 16 32)")
+    group.add_argument("--sample-size", type=int,
+                       help="maximum ligands sampled per trial (default: 2048 for streams, 1024 otherwise)")
+    group.add_argument("--tune-streams", action=BooleanOptionalAction,
+                       help="require CUDA stream tuning or disable it (default: automatic for eligible "
+                            "CUDA screens with --warp-reduce --num-modes 1 and the native host library)")
+    group.add_argument("--stream-counts", type=int, metavar="N", nargs="+", choices=range(1, _MAX_STREAMS + 1),
+                       help=f"require stream tuning and choose counts to test (default: 1–{_MAX_STREAMS})")
+    group.add_argument("--worker-counts", type=int, nargs="+",
+                       help="also compare these conventional process counts during stream tuning, "
+                            "or set the worker grid for other screens (default there: 1 4 7 10 12)")
+    group.add_argument("--batch-sizes", type=int, nargs="+",
+                       help="ligands per batch (default: 16 32 64 for streams, 8 16 32 otherwise)")
     group.add_argument("--report", type=Path, help="optional path for a new JSON tuning report")
     parser.set_defaults(auto_stage=False, overwrite=False, quiet=True)
 
 
-def _trial(args, center, size, ligands, search, num_modes, gnina, workers, batch):
+def _trial_args(args, workers, batch, streams=0):
+    """Give validation and dispatch the same production scheduling options."""
+    return Namespace(**(vars(args) | {"workers": workers, "batch": batch, "streams": streams}))
+
+
+def _label(workers, batch, streams=None):
+    """Include the stream count only for an opt-in sweep."""
+    label = f"workers {workers}, batch {batch}"
+    return label if streams is None else f"{label}, streams {streams}"
+
+
+@contextmanager
+def _trial_directory(workspace):
+    """Use identical absolute pose paths in every CSV, with fresh files for each run."""
+    if workspace is None:
+        with TemporaryDirectory(prefix="shoal-tune-") as folder:
+            yield Path(folder)
+        return
+    folder = Path(workspace) / "trial"
+    folder.mkdir()
+    try:
+        yield folder
+    finally:
+        if folder.exists():  # The first successful run becomes the reference.
+            rmtree(folder)
+
+
+def _verify_outputs(summary, jobs, setting):
+    """Keep the complete control on disk and compare every measured output to it."""
+    reference = summary.parent.with_name("reference")
+    if not summary.is_file() or not all(path.is_file() for _, path in jobs):
+        raise ValueError(f"{_label(*setting)}: missing score CSV or pose")
+    if setting == _CONTROL and not reference.exists():
+        with summary.open(encoding="utf-8", newline="") as stream:
+            rows = csv.reader(stream)
+            if tuple(next(rows, ())) != _SCORE_COLUMNS:
+                raise ValueError("Invalid control score header")
+            for (ligand, pose), row in zip(jobs, rows, strict=True):
+                source, score, path, status, error, cnn = row
+                if ((source, path, status, error, cnn) != (str(ligand), str(pose), "ok", "", "")
+                        or not score or not isfinite(float(score)) or not pose.stat().st_size):
+                    raise ValueError(f"Incomplete control output for {ligand}")
+        summary.parent.rename(reference)
+        return
+    if summary.read_bytes() != (reference / summary.name).read_bytes():
+        raise ValueError(f"Score CSV differs from the conventional control for {_label(*setting)}")
+    for ligand, pose in jobs:
+        if pose.read_bytes() != (reference / pose.name).read_bytes():
+            raise ValueError(f"Pose for {ligand} differs from the conventional control for {_label(*setting)}")
+
+
+def _trial(args, center, size, ligands, search, num_modes, gnina, workers, batch, streams=0, *, workspace=None):
     """Time worker setup, docking and pose output with a disposable output directory."""
-    trial_args = Namespace(**(vars(args) | {"workers": workers, "batch": batch}))
-    with TemporaryDirectory(prefix="shoal-tune-") as folder:
-        jobs = [(ligand, Path(folder) / f"{index}.pdbqt") for index, ligand in enumerate(ligands)]
+    trial_args = _trial_args(args, workers, batch, streams)
+    label = _label(workers, batch, streams if args.tune_streams else None)
+    with _trial_directory(workspace) as folder:
+        summary = folder / "scores.csv" if workspace is not None else None
+        jobs = [(ligand, folder / f"{index}.pdbqt") for index, ligand in enumerate(ligands)]
         shards = _worker_shards(jobs, workers, batch)
         start = perf_counter()
         try:
-            status = _dispatch(trial_args, center, size, shards, search, num_modes, gnina, None)
+            status = _dispatch(trial_args, center, size, shards, search, num_modes, gnina, summary)
         except (OSError, ValueError, RuntimeError, cl.Error) as exc:
-            _log(f"workers {workers}, batch {batch}: {exc}", error=True)
+            _log(f"{label}: {exc}", error=True)
             return None
         elapsed = perf_counter() - start
         if status == 130:
             raise KeyboardInterrupt
-        if status or not all(path.is_file() for _, path in jobs):
-            _log(f"workers {workers}, batch {batch}: incomplete trial", error=True)
+        if status or (summary is None and not all(path.is_file() for _, path in jobs)):
+            _log(f"{label}: incomplete trial", error=True)
             return None
+        if summary is not None:
+            _verify_outputs(summary, jobs, (workers, batch, streams))
     return elapsed
 
 
 def _report(args, search, gpu, sample_size, winner, measurements):
     """Write search settings and trial timings for reuse on equivalent batch workers."""
+    def settings(key):
+        """Keep the original JSON schema for conventional pilots."""
+        return dict(zip(("workers", "batch", "streams"), key))
+
     report = {
         "shoal_version": __version__,
         "backend": args.backend,
@@ -66,22 +142,72 @@ def _report(args, search, gpu, sample_size, winner, measurements):
             "warp_reduce": args.warp_reduce,
         },
         "recommendation": {
-            "workers": winner[0], "batch": winner[1],
+            **settings(winner),
             "ligands_per_second": sample_size / median(measurements[winner]),
         },
         "trials": [
-            {"workers": workers, "batch": batch, "wall_seconds": times}
-            for (workers, batch), times in measurements.items()
+            {**settings(key), "wall_seconds": times}
+            for key, times in measurements.items()
         ],
     }
+    if args.tune_streams:
+        successful = sum(t is not None for times in measurements.values() for t in times)
+        report["verification"] = {
+            "reference": settings(_CONTROL), "compared_trials": successful - 1,
+            "score_csv": "byte-identical",
+            "poses_per_trial": sample_size, "pose_files": "byte-identical",
+        }
     with open_output(args.report, overwrite=False) as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")
 
 
+def _use_streams(args, count):
+    """Share the docking preflight. Only automatic selection can fall back to workers."""
+    if args.tune_streams is False and args.stream_counts:
+        raise ValueError("--stream-counts conflicts with --no-tune-streams")
+    required = args.tune_streams or args.stream_counts
+    if args.tune_streams is False or (not required and args.backend != "cuda"):
+        return False
+    try:
+        cli._stream_requirements(_trial_args(args, 1, _CONTROL[1], 1))
+        if count < _CONTROL[1]:
+            raise ValueError("--tune-streams needs at least 64 distinct ligands to fill the control batch")
+        if any(not 2 <= cap <= 64 for cap in args.batch_sizes or ()):
+            raise ValueError("Stream tuning needs --batch-sizes between 2 and 64")
+    except ValueError as exc:
+        if required:
+            raise
+        _log(f"Tuning conventional workers instead of streams. {exc}")
+        return False
+    return True
+
+
+def _candidates(args, count):
+    """Only measure layouts with enough ligands to fill each worker or stream once."""
+    if not args.tune_streams:
+        workers = sorted(set(args.worker_counts or _WORKER_COUNTS))
+        batches = sorted(set(args.batch_sizes or _WORKER_BATCHES))
+        return [(n, cap) for n, cap in product(workers, batches) if n * cap <= count]
+
+    batches = sorted(set(args.batch_sizes or _STREAM_BATCHES))
+    streams = sorted(set(args.stream_counts or range(1, _MAX_STREAMS + 1)))
+    candidates = [(1, cap, n) for cap, n in product(batches, streams) if cap * n <= count]
+    if not candidates:
+        raise ValueError("Increase --sample-size or reduce the stream count or batch size to fill every stream")
+    if len(candidates) < len(batches) * len(streams):
+        _log(f"Skipping layouts too large for this sample. Use at least {max(batches) * max(streams)} "
+             "distinct ligands to fill the entire stream grid.")
+    for n, cap in product(sorted(set(args.worker_counts or ())), batches):
+        if n * cap <= count and (n, cap, 0) != _CONTROL:
+            candidates.append((n, cap, 0))
+    return candidates
+
+
 def tune(args, center, size, search, num_modes, gnina):
     """Test a grid of scheduling settings and confirm the two fastest candidates."""
-    if args.sample_size < 2 or any(value < 1 for value in (*args.worker_counts, *args.batch_sizes)):
+    grids = (args.worker_counts or (), args.batch_sizes or ())
+    if (args.sample_size is not None and args.sample_size < 2) or any(value < 1 for grid in grids for value in grid):
         raise ValueError("Use at least two sampled ligands and positive worker counts and batch sizes")
     if args.report and (args.report.exists() or args.report.is_symlink()):
         raise ValueError(f"Tuning report already exists: {args.report}")
@@ -89,12 +215,11 @@ def tune(args, center, size, search, num_modes, gnina):
         raise ValueError(f"Tuning report directory does not exist: {args.report.parent}")
 
     ligands = _ligand_paths(args)
-    count = min(args.sample_size, len(ligands))
-    candidates = [
-        (workers, batch)
-        for workers, batch in product(sorted(set(args.worker_counts)), sorted(set(args.batch_sizes)))
-        if workers * batch <= count
-    ]
+    count = min(args.sample_size or 2048, len(ligands))
+    args.tune_streams = _use_streams(args, count)
+    if not args.tune_streams and args.sample_size is None:
+        count = min(1024, count)
+    candidates = _candidates(args, count)
     if count < 2 or not candidates:
         raise ValueError("Supply a sample large enough for the candidates, or use smaller worker counts and batches")
     rng = Random(args.seed)
@@ -108,17 +233,50 @@ def tune(args, center, size, search, num_modes, gnina):
     gpu = _device(args.device, args.backend)
     _log(f"Tuning {gpu.name} ({args.backend}) with {count} ligands, "
          f"{search.starts} starts, {search.steps} steps")
+    if args.tune_streams:
+        _log("Checking CUDA streams in one process against a conventional one-worker reference. "
+             "Each successful trial must match its scores and poses byte for byte.")
+    # The streaming kernels have their own compilation cache. Warm both paths
+    # before timing so the first random stream count does not pay for compilation.
     warmup = sample[:8]
-    if _trial(args, center, size, warmup, search, num_modes, gnina, 1, len(warmup)) is None:
-        raise ValueError("Calibration warm-up failed. Check the input files and GPU output above")
+    for streams in ((0, 1) if args.tune_streams else (0,)):
+        if _trial(args, center, size, warmup, search, num_modes, gnina, 1, len(warmup), streams) is None:
+            raise ValueError("Calibration warm-up failed. Check the input files and GPU output above")
 
     rng.shuffle(candidates)
+    if args.tune_streams:
+        candidates.insert(0, _CONTROL)
+    check = TemporaryDirectory(prefix="shoal-check-") if args.tune_streams else nullcontext()
+    with check as workspace:
+        trial = partial(_trial, args, center, size, sample, search, num_modes, gnina, workspace=workspace)
+        winner, measurements = _sweep(candidates, trial, count)
+
+    rate = count / median(measurements[winner])
+    flags = f"--workers {winner[0]} --batch {winner[1]}"
+    if args.tune_streams:
+        flags += f" --streams {winner[2]} --backend cuda --warp-reduce"
+        flags += f" --starts {search.starts} --steps {search.steps} --num-modes {num_modes}"
+    _log(f"Recommended: {flags} ({rate:.2f} ligands/s, median of 3 trials)")
+    if args.report:
+        _report(args, search, gpu, count, winner, measurements)
+    return 0
+
+
+def _sweep(candidates, trial, count):
+    """Run the pilot and repeat its two fastest successful configurations."""
     measurements = {}
-    for workers, batch in candidates:
-        elapsed = _trial(args, center, size, sample, search, num_modes, gnina, workers, batch)
-        measurements[workers, batch] = [elapsed]
+    for key in candidates:
+        elapsed = trial(*key)
+        measurements[key] = [elapsed]
+        if key == _CONTROL and elapsed is None:
+            raise ValueError("The conventional control failed. Cannot verify stream outputs")
         if elapsed is not None:
-            _log(f"workers {workers}, batch {batch}: {count / elapsed:.2f} ligands/s")
+            _log(f"{_label(*key)}: {count / elapsed:.2f} ligands/s")
+
+    if _CONTROL in measurements and not any(
+        key[2] and times[0] is not None for key, times in measurements.items()
+    ):
+        raise ValueError("All CUDA stream trials failed. Check the optional native build and GPU output")
 
     successful = sorted((key for key in measurements if measurements[key][0] is not None),
                         key=lambda key: (measurements[key][0], key))
@@ -127,17 +285,13 @@ def tune(args, center, size, search, num_modes, gnina):
 
     finalists = successful[:2]
     for order in (finalists[::-1], finalists):
-        for workers, batch in order:
-            times = measurements[workers, batch]
+        for key in order:
+            times = measurements[key]
             if None not in times:
-                times.append(_trial(args, center, size, sample, search, num_modes, gnina, workers, batch))
+                times.append(trial(*key))
     confirmed = [key for key in finalists if None not in measurements[key]]
     if not confirmed:
         raise ValueError("The fastest configurations failed on repeat. Try smaller batches or fewer workers")
 
     winner = min(confirmed, key=lambda key: (median(measurements[key]), key))
-    rate = count / median(measurements[winner])
-    _log(f"Recommended: --workers {winner[0]} --batch {winner[1]} ({rate:.2f} ligands/s, median of 3 trials)")
-    if args.report:
-        _report(args, search, gpu, count, winner, measurements)
-    return 0
+    return winner, measurements

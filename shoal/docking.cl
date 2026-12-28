@@ -110,6 +110,36 @@ inline float2 contact(float r, int t1, int t2) {
     return result;
 }
 
+#if defined(SHOAL_CUDA_PIPELINE) && MAX_ATOMS <= WIDTH
+// In this rigid Vina specialization every atom owns a lane. Cache the radii
+// and contact predicates once per pose, keeping contact()'s arithmetic order.
+#define SHOAL_PAIR_MASKS
+inline float2 pair_meta(float r, float ri, float rj, int hyd, int hb) {
+    float d = r - ri - rj;
+    float overlap = fmin(d, 0.0f);
+    float far = d - 3.0f;
+    float g1 = VINA_GAUSS1 * native_exp(-4.0f * d * d);
+    float g2 = VINA_GAUSS2 * native_exp(-0.25f * far * far);
+    float2 result = (float2)(
+        g1 + g2 + VINA_REPULSION * overlap * overlap,
+        -8.0f * d * g1 - 0.5f * far * g2 + (2.0f * VINA_REPULSION) * overlap
+    );
+    const float hydrophobic_good = 0.5f, hydrophobic_bad = 1.5f;
+    const float hydrophobic_weight = VINA_HYDROPHOBIC;
+    const float hbond_good = -0.7f, hbond_weight = VINA_HBOND;
+    if (hyd) {
+        float span = hydrophobic_bad - hydrophobic_good;
+        result.x += hydrophobic_weight * clamp((hydrophobic_bad - d) / span, 0.0f, 1.0f);
+        if (d > hydrophobic_good && d < hydrophobic_bad) result.y -= hydrophobic_weight / span;
+    }
+    if (hb) {
+        result.x += hbond_weight * clamp(d / hbond_good, 0.0f, 1.0f);
+        if (d > hbond_good && d < 0.0f) result.y += hbond_weight / hbond_good;
+    }
+    return result;
+}
+#endif
+
 #ifdef SHOAL_DKOES_SCORING
 #define DKOES_CHARGE_MAP 23
 
@@ -763,6 +793,20 @@ kernel void relax(
 #endif
     for (int j = lane; j < stride; j += WIDTH) p[j] = initial[pose * stride + j];
 
+#ifdef SHOAL_PAIR_MASKS
+    // The prepared rigid Vina peer lists are unique and in ascending order.
+    uint peer_bits = 0;
+    if (lane < atoms)
+        for (int k = peer_offsets[lane]; k < peer_offsets[lane + 1]; ++k)
+            peer_bits |= 1u << peers[k];
+    int type_self = lane < atoms ? (int)base[lane].w : -1;
+    float radius_self = type_self >= 0 ? RADII[type_self] : 0.0f;
+    uint hyd_mask = __ballot_sync(0xffffffffu, hydrophobic(type_self));
+    uint d_mask = __ballot_sync(0xffffffffu, donor(type_self));
+    uint a_mask = __ballot_sync(0xffffffffu, acceptor(type_self));
+    hyd_mask = hydrophobic(type_self) ? hyd_mask : 0u;
+    uint hb_mask = (donor(type_self) ? a_mask : 0u) | (acceptor(type_self) ? d_mask : 0u);
+#endif
     for (int step = 0; step <= iterations; ++step) {
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int j = lane; j < torsions; j += WIDTH) {
@@ -780,13 +824,21 @@ kernel void relax(
                                           , atoms, torsions
 #endif
             );
+#ifdef SHOAL_PAIR_MASKS
+            positions[i] = (float4)(point, radius_self);
+#else
             positions[i] = (float4)(point, base[i].w);
+#endif
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         float2 energy = (float2)(0);
         for (int i = lane; i < atoms; i += WIDTH) {
             float4 point = positions[i];
+#ifdef SHOAL_PAIR_MASKS
+            int type = type_self;
+#else
             int type = (int)point.w;
+#endif
             float4 grad = (float4)(0);
             if (type >= 0) {
 #ifdef SHOAL_FLEX
@@ -829,8 +881,13 @@ kernel void relax(
                 }
 #endif
                 float intra = 0.0f;
+#ifdef SHOAL_PAIR_MASKS
+                for (uint todo = peer_bits; todo; todo &= todo - 1) {
+                    int peer = __ffs(todo) - 1;
+#else
                 for (int k = peer_offsets[i]; k < peer_offsets[i + 1]; ++k) {
                     int peer = peers[k];
+#endif
                     float4 other = positions[peer];
                     float3 delta = point.xyz - other.xyz;
                     float r2 = dot(delta, delta);
@@ -838,6 +895,9 @@ kernel void relax(
                         float r = sqrt(fmax(r2, 1e-12f));
 #ifdef SHOAL_AD4
                         float2 value = ad4_contact(r, type, (int)other.w, charges[i], charges[peer]);
+#elif defined(SHOAL_PAIR_MASKS)
+                        uint bit = 1u << peer;
+                        float2 value = pair_meta(r, radius_self, other.w, hyd_mask & bit, hb_mask & bit);
 #else
                         float2 value = contact(r, type, (int)other.w);
 #ifdef SHOAL_DKOES_SCORING
@@ -884,6 +944,24 @@ kernel void relax(
         // translation, world-frame rotation and current rotatable bond axes.
         for (int j = lane; j < parameters; j += WIDTH) {
             float grad = 0.0f;
+#if defined(SHOAL_CUDA_PIPELINE) && MAX_ATOMS <= 64
+            // One loop over rigid ligand atoms for all three kinds of DoF.
+            // These shapes have at most one torsion mask word per atom.
+            float3 pivot = translation;
+            float3 axis = (float3)(0.0f);
+            if (j >= 6) {
+                int2 ends = axes[j - 6];
+                pivot = positions[ends.x].xyz;
+                axis = normalize(positions[ends.y].xyz - pivot);
+            }
+            for (int i = 0; i < atoms; ++i) {
+                float3 g = gradients[i].xyz;
+                float3 t = cross(positions[i].xyz - pivot, g);
+                if (j < 3) grad += g[j];
+                else if (j < 6) grad += t[j - 3];
+                else if (membership[i] & (1u << ((j - 6) & 31))) grad += dot(axis, t);
+            }
+#else
             if (j < 3) {
                 for (int i = 0; i < ligand_atoms; ++i) grad += gradients[i][j];
             } else if (j < 6) {
@@ -903,6 +981,7 @@ kernel void relax(
                         grad += dot(axis, cross(positions[i].xyz - pivot, gradients[i].xyz));
                 }
             }
+#endif
             int slot = j / WIDTH;
             first[slot] = 0.85f * first[slot] + 0.15f * grad;
             second[slot] = 0.98f * second[slot] + 0.02f * grad * grad;

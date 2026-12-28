@@ -387,3 +387,48 @@ def _parse_torsion_tree(lines, path, *, require_torsdof=True):
     pivot = coords[root].mean(axis=0)
     return Ligand(coords, types, axes, affected, peers, pivot,
                   1.0 + 0.05846 * n_rotors, lines, atom_lines)
+
+
+# The opt-in CUDA stream path alone needs the host library. Keep its ctypes
+# bindings out of regular structure imports.
+def host_available():
+    """Return whether this checkout has a compatible native host library."""
+    from ._cuda_host import host_available as available
+    return available()
+
+
+def host_eligible(backend="cuda", scoring="vina", flex=None):
+    """Check host support after the caller has opted into streaming."""
+    return backend == "cuda" and scoring == "vina" and not flex and host_available()
+
+
+def read_compact(path, metrics=None):
+    """Read a small rigid Vina input, falling back to the regular parser."""
+    from ._cuda_host import read_compact as read
+    return read(path, metrics)
+
+
+def host_window(chunk, metrics=None):
+    """Return a ligand or None for each (input, destination) in a read window."""
+    from ._cuda_host import host_window as read
+    return read(chunk, metrics)
+
+
+def host_save(result, path, metrics=None):
+    """Write an exclusive top pose, returning False to request Python output."""
+    from ._cuda_host import host_save as save
+    return save(result, path, metrics)
+
+
+def host_save_many(block, metrics=None):
+    """Write (source, path, result) triples exclusively and return ordered statuses."""
+    from ._cuda_host import host_save_many as save
+    return save(block, metrics)
+
+
+def __getattr__(name):
+    """Expose the prototype's private _host.emit_many ABI on explicit request."""
+    if name == "_host":
+        from ._cuda_host import _library
+        return _library()
+    raise AttributeError(name)

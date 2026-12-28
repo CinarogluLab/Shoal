@@ -5,7 +5,9 @@
 | File | Responsibility |
 | --- | --- |
 | [shoal/cli.py](../shoal/cli.py) | Validate input and output paths, assign ligands to workers, and write PDBQT output. |
-| [shoal/autotune.py](../shoal/autotune.py) | Run an optional worker and batch sweep through the same CLI dispatch path as a production screen. |
+| [shoal/autotune.py](../shoal/autotune.py) | Tune CUDA streams or conventional workers through the production CLI dispatch path. |
+| [shoal/_cuda_pipeline.py](../shoal/_cuda_pipeline.py) | Schedule independent CUDA streams and share read-only receptor maps. |
+| [shoal/_stream_cli.py](../shoal/_stream_cli.py) | Overlap ligand input, GPU execution and ordered output reporting. |
 | [shoal/survivors.cuh](../shoal/survivors.cuh) | Rank, filter and gather parent poses on CUDA for eligible batches. |
 | [shoal/engine.py](../shoal/engine.py) | Own GPU sessions, build receptor maps, schedule pose search, and rank results. |
 | [shoal/docking.cl](../shoal/docking.cl) | Build interaction maps, evaluate scores and gradients, relax poses, and filter near-duplicates. |
@@ -17,6 +19,10 @@
 | [scripts/build_native.py](../scripts/build_native.py) | Package the CLI, dependencies, and OpenCL and CUDA kernel sources for the host platform. |
 
 ## How a docking run is scheduled
+
+With `--streams 1` through `--streams 8`, one CUDA process holds the receptor maps. Each stream owns its pose buffers and handles separate batches. CPU threads overlap input and output with GPU work. The optional [tuner](stream-tuning.md) compares stream layouts against conventional output before recommending a setting.
+
+The conventional path works as follows.
 
 1. The CLI checks that output paths are unique before it assigns contiguous batches of ligand jobs to worker processes. Short libraries use fewer workers. The final worker also handles any partial tail batch.
 2. Each worker creates a `DockingSession` on the selected GPU and reuses receptor maps across its batches. Each worker owns a GPU context. Within a worker, a writer thread saves finished poses while the next batch docks.

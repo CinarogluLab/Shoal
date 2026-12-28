@@ -28,6 +28,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--output-root", type=Path, default=ROOT / "results" / "native")
     parser.add_argument("--archive", action="store_true", help="also create a zip or tar.gz release archive")
+    parser.add_argument("--no-cuda-host", action="store_true",
+                        help="skip compiling the streaming helper on Windows and Linux x86-64")
     args = parser.parse_args()
     system = SYSTEMS.get(platform.system())
     if system is None:
@@ -48,6 +50,13 @@ def main():
     if system == "macos" and not apple_bridge.is_file():
         parser.error("Build in a conda-forge environment with ocl_icd_wrapper_apple installed.")
 
+    # Bundle the matching host ABI for stream scheduling, without shipping CUDA.
+    host = None
+    if system in ("windows", "linux") and architecture == "x86_64" and not args.no_cuda_host:
+        subprocess.run([sys.executable, str(ROOT / "scripts" / "build_cuda_host.py")], check=True)
+        filename = "shoal_cuda_host.dll" if system == "windows" else "shoal_cuda_host.so"
+        host = ROOT / "native" / "build" / filename
+
     # Keep the generated spec and intermediate files out of the release bundle.
     with tempfile.TemporaryDirectory(prefix=".build-", dir=target) as build:
         options = [
@@ -58,6 +67,8 @@ def main():
             "--add-data", f"{ROOT / 'shoal' / 'survivors.cuh'}:shoal",
             "--collect-all", "pyopencl", "--exclude-module", "cuda",
         ]
+        if host is not None:
+            options.extend(("--add-binary", f"{host}:native/build"))
         # Windows OpenCL wheels use a sibling directory for their DLLs. Preserve
         # that layout so PyOpenCL can discover the DLLs when imported.
         for flag, files in (("--add-data", wheel_data), ("--add-binary", wheel_libraries)):
@@ -71,6 +82,8 @@ def main():
         run([*options, str(entry)])
 
     bundle = target / "shoal"
+    if host is not None and not (bundle / "_internal" / "native" / "build" / host.name).is_file():
+        raise RuntimeError("Missing CUDA streaming helper in native bundle")
     # The help and version commands do not load the runtime-compiled GPU sources.
     for kernel in ("docking.cl", "cuda_vectors.cuh", "survivors.cuh"):
         if (bundle / "_internal" / "shoal" / kernel).read_bytes() != (ROOT / "shoal" / kernel).read_bytes():
@@ -84,6 +97,7 @@ def main():
         shutil.copyfile(ROOT / "licenses" / "ocl_icd_wrapper_apple.txt",
                         bundle / "LICENSE-Apple-OpenCL-bridge.txt")
     subprocess.run([str(bundle / executable), "--help"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([str(bundle / executable), "autotune", "--help"], check=True, stdout=subprocess.DEVNULL)
     subprocess.run([str(bundle / executable), "--version"], check=True)
     print(bundle / executable)
     if args.archive:
