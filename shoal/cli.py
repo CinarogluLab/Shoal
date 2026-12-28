@@ -98,7 +98,7 @@ def _drain(pending, failures, *, overwrite=True, outcomes=None, quiet=False):
 def _parser(*, tuning=False):
     """Define CLI options and source the search defaults from Search."""
     description = ("Measure GPU batch throughput on a sample of prepared PDBQT ligands."
-                   if tuning else "Dock prepared PDBQT ligands on an OpenCL GPU.")
+                   if tuning else "Dock prepared PDBQT ligands on an OpenCL or CUDA GPU.")
     parser = argparse.ArgumentParser(
         prog="shoal autotune" if tuning else None, description=description,
         epilog=None if tuning else "For optional batch tuning, run shoal autotune --help.",
@@ -164,6 +164,9 @@ def _parser(*, tuning=False):
                      help="GPU compute backend (CUDA is experimental)")
     if not tuning:
         gpu.add_argument("--list-devices", action="store_true", help="list GPUs for the selected backend and exit")
+        gpu.add_argument("--streams", type=int, choices=range(5), default=0,
+                         help="CUDA batch streams in one process (1–4, Windows native build, "
+                              "fixed rigid top-1 Vina). 0 uses the conventional worker path.")
         gpu.add_argument("--batch", type=int, default=16, help="ligands per worker's GPU batch (default: %(default)s)")
         gpu.add_argument("--workers", type=int, default=7,
                          help="maximum concurrent processes on the selected GPU (default: %(default)s)")
@@ -423,7 +426,29 @@ def _ligand_paths(args):
     return ligands
 
 
-def _plan_outputs(args, gnina):
+def _in_one_directory(paths):
+    """Use one directory scan in place of many file queries on a large, flat library."""
+    if len(paths) < 128:
+        return False
+    parent = paths[0].parent
+    if any(p.parent != parent for p in paths):
+        return False
+    missing = {p.name for p in paths}
+    try:
+        with os.scandir(parent) as entries:
+            for i, entry in enumerate(entries):
+                if i > max(50_000, 4 * len(paths)):
+                    break
+                if entry.name in missing and entry.is_file():
+                    missing.remove(entry.name)
+                    if not missing:
+                        return True
+    except OSError:
+        pass  # Keep the individual checks and their specific errors.
+    return False
+
+
+def _plan_outputs(args, gnina, prefetch=None):
     """Validate supplied files and choose distinct pose and report destinations."""
     ligands = _ligand_paths(args)
     if args.out is not None and len(ligands) != 1:
@@ -433,12 +458,16 @@ def _plan_outputs(args, gnina):
                           if path is not None)]
     if gnina is not None:
         inputs.extend((gnina.receptor, Path(gnina.executable)))
-    for path in inputs:
+    # Preserve all source paths for collision checks, even when the scan succeeds.
+    scan = prefetch is not None and _in_one_directory(ligands)
+    for path in inputs[len(ligands):] if scan else inputs:
         if not path.is_file():
             raise ValueError(f"Input file does not exist or is not a file: {path}")
     if args.maps is not None:
         inputs.extend((*AutoGrid(args.maps).paths, args.maps))
 
+    if prefetch is not None:
+        prefetch(ligands[:512])
     library = len(ligands) > 1 or args.ligand_dir is not None or args.ligand_index is not None
     out_dir = args.out_dir
     if library and args.out is None and out_dir is None:
@@ -454,6 +483,20 @@ def _plan_outputs(args, gnina):
     if summary is None and library:
         summary = poses[0].parent / "scores.csv"
     destinations = poses if summary is None else [*poses, summary]
+    # A fresh directory cannot contain aliases to existing files. Keep the complete
+    # check for explicit destinations, existing directories and unusual filenames.
+    if (prefetch is not None and library and out_dir is not None
+            and args.out is None and args.summary is None
+            and len(set(destinations)) == len(destinations)
+            and all(p.parent == out_dir and p.name.isascii() and not p.is_reserved()
+                    and p.name.replace("_", "").replace("-", "").replace(".", "").isalnum()
+                    for p in destinations)):
+        try:
+            out_dir.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            pass
+        else:
+            return list(zip(ligands, poses, strict=True)), summary
     resolved = {path.resolve() for path in destinations}
     if len(resolved) != len(destinations) or resolved & {path.resolve() for path in inputs}:
         raise ValueError("Each output path must be unique and distinct from the inputs")
@@ -522,6 +565,13 @@ def _worker_shared_maps(args, center, size):
 
 def _dispatch(args, center, size, shards, search, candidate_modes, gnina, summary):
     """Run the workers and publish one library CSV without sharing open files."""
+    if getattr(args, "streams", 0):
+        from ._stream_cli import screen
+
+        _stream_requirements(args)
+        if len(shards) != 1 or candidate_modes != 1 or gnina is not None:
+            raise ValueError("CUDA streaming requires one shard, one mode and no rescoring")
+        return screen(args, center, size, search, planned=(shards[0], summary))
     temporary = TemporaryDirectory(prefix="shoal-scores-") if summary is not None else nullcontext(None)
     with temporary as folder:
         reports = [Path(folder) / f"{index}.csv" if folder else None for index in range(len(shards))]
@@ -534,6 +584,25 @@ def _dispatch(args, center, size, shards, search, candidate_modes, gnina, summar
         if summary is not None and not _write_summary(summary, shards, reports, overwrite=args.overwrite):
             return status or 1
         return status
+
+
+def _stream_requirements(args):
+    """Limit the opt-in batch pipeline to validated rigid screening configurations."""
+    if args.backend != "cuda" or args.workers != 1 or not args.warp_reduce:
+        raise ValueError("--streams requires --backend cuda --workers 1 --warp-reduce")
+    if (args.scoring != "vina" or args.vina_weights or args.flex or args.maps or args.gnina_rescore
+            or args.num_modes != 1 or args.share_receptor_maps is True):
+        raise ValueError("--streams requires rigid default Vina scoring and --num-modes 1")
+    if (args.staged or args.auto_stage or args.no_sort_batches or args.no_shapes
+            or (args.starts, args.steps) not in {(512, 60), (2048, 60), (2048, 120)}
+            or (args.rounds, args.finalists, args.refine_steps) != (3, 48, 54)):
+        raise ValueError("--streams requires fixed refinement at 512/60, 2048/60 or 2048/120 "
+                         "with default rounds, finalists, final steps, shapes and sorting")
+    if not 2 <= args.batch <= 64 or args.seed < 0:
+        raise ValueError("--streams needs a batch cap between 2 and 64 and a nonnegative seed")
+    from ._stream_cli import check_host
+
+    check_host()
 
 
 def main(argv=None):
@@ -592,6 +661,15 @@ def main(argv=None):
             from .autotune import tune
 
             return tune(args, center, size, search, candidate_modes, gnina)
+        if args.streams:
+            from ._stream_cli import screen
+
+            if not any(v == "--workers" or v.startswith("--workers=") for v in argv):
+                args.workers = 1
+            if not any(v == "--batch" or v.startswith("--batch=") for v in argv):
+                args.batch = 64
+            _stream_requirements(args)
+            return screen(args, center, size, search)
         jobs, summary = _plan_outputs(args, gnina)
         shards = _worker_shards(jobs, args.workers, args.batch)
         _log(f"Docking {len(jobs)} ligand(s) with {len(shards)} worker(s), "
