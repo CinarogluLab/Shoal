@@ -75,7 +75,9 @@ Check `example-screen/scores.csv` for two rows with `status=ok`. For your own sc
 shoal --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --out-dir docked --num-modes 1
 ```
 
-For a specific ligand list, replace `--ligand-dir ligands` with `--ligand-index ligands.txt`. Put one PDBQT path on each line. Relative paths resolve from the directory containing the index. Blank lines and lines starting with `#` are ignored. You can also give several paths after `--ligand`. Shoal checks every supplied input path before docking.
+**Shoal indexes `--ligand-dir` automatically** for docking and autotuning in the current source code. It caches the sorted filenames and checks the directory on each run, so adding, removing or renaming a ligand updates the list. Shoal always reads the current PDBQT files. The cache contains no molecular data, scores or poses.
+
+For a subset, a custom order or files in several folders, replace `--ligand-dir ligands` with `--ligand-index ligands.txt`. Put one PDBQT path on each line. Relative paths resolve from the directory containing the index. Blank lines and lines starting with `#` are ignored. You can also give several paths after `--ligand`. Shoal checks every supplied input path before docking.
 
 Library runs default to `./docked/` and write one `<ligand>_out.pdbqt` file per input. Use unique ligand basenames and keep the input and output folders separate. If any destination already exists, the run stops before docking. Choose a new directory for a new run, or explicitly pass `--overwrite` to replace results at those paths.
 
@@ -83,7 +85,7 @@ Open `scores.csv` in the output directory for one row per input in input order. 
 
 ## Maximize GPU throughput
 
-For a large library on an NVIDIA GPU, start with **one CUDA process per GPU** and tune how many batches it runs at once. Each CUDA stream is a queue that processes batches of ligands. While one stream is moving data, another can run computations. Streams share one copy of the receptor grids. The best stream count depends on the GPU, the molecules and how quickly the host can read and write files. If you already have CUDA and a ligand list, jump to [the tuner](#4-find-the-best-stream-count-and-batch-size).
+For a large library on an NVIDIA GPU, start with **one CUDA process per GPU** and tune how many batches it runs at once. Each CUDA stream is a queue that processes batches of ligands. While one stream is moving data, another can run computations. Streams share one copy of the receptor grids. The best stream count depends on the GPU, the molecules and how quickly the host can read and write files. If you already have CUDA and a ligand directory, jump to [the tuner](#4-find-the-best-stream-count-and-batch-size).
 
 ### 1. Set up CUDA
 
@@ -112,9 +114,20 @@ For a fast first pass, try **512 starts, 60 steps and one output pose** with the
 
 Streaming supports a **rigid receptor** with default Vina weights, fixed refinement, `--warp-reduce` and `--num-modes 1`. Supported starts/steps combinations are 256/60, 512/60, 1024/60, 2048/60 and 2048/120. Leave rounds, finalists, final refinement, sorting and shape specialization at their defaults.
 
-### 3. Prepare a reusable ligand list
+### 3. Point Shoal at your ligand directory
 
-For large libraries, try `--ligand-index` to skip rebuilding the list of paths on every run. Shoal still validates the inputs. Create `ligands.txt` once from the prepared PDBQT files directly inside `ligands/`. These commands write one absolute path per line. Regenerate the list if you move, add or remove files.
+Use `--ligand-dir ligands` in both commands below. The first run creates the index. Subsequent runs reuse it as long as the filenames match. Shoal checks file types while listing the directory and resolves the output folder once for the whole screen.
+
+On a Windows PC with an RTX 4090, the same 10,000 prepared ZINC ligands took **5.20 s on first use** and **5.27 s with a cached index**, compared with **5.24 s with a manual index** and **8.82 s with the previous directory implementation**. The speedup was already present on first use. We saw no additional speedup from cache reuse in this test.
+
+These are median end-to-end times over four runs per input method against 2BM2 with CUDA, 512 starts, 60 steps, one worker, three streams, a batch cap of 64 and one output pose per ligand. Timing included reading the ligands and writing the poses and scores. The manual list was prepared in advance. All pose files and score reports matched byte for byte. Performance depends on the filesystem.
+
+Shoal stores indexes under `~/.cache/shoal/ligands/`. Set `SHOAL_INDEX_CACHE` to choose another directory, for example on local storage on a compute node. If the cache is unavailable, Shoal still screens the library. You can safely delete the cache between runs.
+
+**Using a precompiled bundle through v0.1.6?** These versions scan the directory on every run. To use a fixed list with those releases, replace `--ligand-dir ligands` with `--ligand-index ligands.txt` in both commands. Regenerate a manual list whenever the library changes.
+
+<details>
+<summary>Create a manual ligand list</summary>
 
 **Windows PowerShell**
 
@@ -129,16 +142,14 @@ $files = Get-ChildItem -LiteralPath .\ligands -File -Filter '*.pdbqt' | Sort-Obj
 find "$PWD/ligands" -maxdepth 1 -type f -name '*.pdbqt' | LC_ALL=C sort > ligands.txt
 ```
 
-On a Windows PC with an RTX 4090, screening 10,000 prepared ligands took **5.06 s with `--ligand-index`** and **8.04 s with `--ligand-dir`**. These are median times over three runs per input method, excluding one-time index creation. Both used 512 starts, 60 steps, three streams and a batch cap of 64. The poses and scores matched. The savings depend on the filesystem.
-
-For small libraries, you can substitute `--ligand-dir ligands` for `--ligand-index ligands.txt` in both commands below.
+</details>
 
 ### 4. Find the best stream count and batch size
 
-Run this optional pilot on an idle GPU with your receptor, box and ligand list. It samples up to 2,048 ligands. Use at least 1,280 distinct input files to fill all 20 streams at the largest batch size.
+Run this optional pilot on an idle GPU with your receptor, box and ligand directory. It samples up to 2,048 ligands. Use at least 1,280 distinct input files to fill all 20 streams at the largest batch size.
 
 ```sh
-shoal autotune --tune-streams --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-index ligands.txt --starts 512 --steps 60 --num-modes 1 --sample-size 2048 --report tuning.json
+shoal autotune --tune-streams --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --sample-size 2048 --report tuning.json
 ```
 
 The tuner tries **1–20 streams** with **16, 32 and 64 ligands per batch**. A higher number of streams can help overlap transfers, but each active batch also needs GPU memory. It checks the scores and pose files against a conventional one-worker run byte for byte, then repeats the two fastest successful configurations. The `Recommended:` line gives the winner by median throughput over three trials. Shoal never starts a pilot automatically or changes your defaults.
@@ -148,7 +159,7 @@ The tuner tries **1–20 streams** with **16, 32 and 64 ligands per batch**. A h
 Replace `--workers 1 --batch 64 --streams 3` below with the worker, batch and stream flags from your recommendation. If you skip tuning, the example is a starting point. A recommendation of `--streams 0` selects conventional workers.
 
 ```sh
-shoal --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-index ligands.txt --starts 512 --steps 60 --num-modes 1 --workers 1 --batch 64 --streams 3 --out-dir docked-cuda
+shoal --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --workers 1 --batch 64 --streams 3 --out-dir docked-cuda
 ```
 
 In a separate RTX 4090 benchmark, three streams with a batch cap of 64 screened 100,000 prepared ZINC ligands against 2BM2 at a median **2,469 ligands/s** over three runs. This includes reading the prepared files and writing poses. Rates depend on molecular complexity, GPU, host CPU and storage.
