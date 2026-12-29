@@ -4,7 +4,7 @@ Shoal docks prepared small molecules into protein binding sites on a GPU. It sup
 
 [First docking job](#run-your-first-docking-job) · [Screen a library](#screen-a-ligand-library) · [Maximize GPU throughput](#maximize-gpu-throughput) · [Resume a CUDA screen](#checkpoint-a-cuda-screen) · [Scoring functions](#choose-a-scoring-function) · [Flexible docking](#dock-with-flexible-receptor-side-chains)
 
-## Quick start for CUDA screening in v1.0.0
+## Quick start for CUDA screening in v1.0.1
 
 [Install the bundle or set up the source version](#1-set-up-cuda) on Windows or Linux x86-64. For a precompiled bundle, replace `shoal` with `.\shoal.exe` in Windows PowerShell or `./shoal` on Linux. From source, use `shoal` or `python -m shoal`. New to docking? [Try one bundled ligand first](#run-your-first-docking-job).
 
@@ -32,7 +32,7 @@ Open `screen/scores.csv` to find the scores and pose paths. If interrupted, keep
 
 ## Install
 
-Choose a precompiled archive from [Shoal v1.0.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.0.0) or [install from source](#build-from-source). All four bundles support OpenCL. The Windows and Linux x86-64 bundles include the CUDA stream helper and tuner. **Bundle users can skip compilation.** For CUDA, [run `install-cuda` once](#1-set-up-cuda).
+Choose a precompiled archive from [Shoal v1.0.1](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.0.1) or [install from source](#build-from-source). All four bundles support OpenCL. The Windows and Linux x86-64 bundles include the CUDA stream helper and tuner. **Bundle users can skip compilation.** For CUDA, [run `install-cuda` once](#1-set-up-cuda).
 
 | Platform | Release archive |
 | --- | --- |
@@ -115,14 +115,14 @@ For a large library on an NVIDIA GPU, start with **one CUDA process per GPU** an
 
 Use an NVIDIA driver compatible with CUDA 12.9 on Windows or Linux x86-64. Select the GPU number printed by `shoal --backend cuda --list-devices`. The examples below use device 0.
 
-**Precompiled v1.0.0 bundle.** Open a terminal in the extracted `shoal/` directory and run the commands for your platform. The first command downloads the CUDA runtime into `cuda-runtime/`. Use `.\shoal.exe` on Windows or `./shoal` on Linux wherever the examples below use `shoal`.
+**Precompiled v1.0.1 bundle.** Open a terminal in the extracted `shoal/` directory and run the commands for your platform. The first command downloads the CUDA runtime into `cuda-runtime/`. Use `.\shoal.exe` on Windows or `./shoal` on Linux wherever the examples below use `shoal`.
 
 | Platform | One-time setup | Check the GPU |
 | --- | --- | --- |
 | Windows PowerShell | `.\shoal.exe install-cuda` | `.\shoal.exe --backend cuda --list-devices` |
 | Linux | `./shoal install-cuda` | `./shoal --backend cuda --list-devices` |
 
-**Source installation.** Extract the source archive from [v1.0.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.0.0). Open its root directory and activate a Python 3.10+ virtual environment. For streams, use MSVC x64 with the Windows SDK or g++ 11 or newer. See the [Linux walkthrough](docs/linux-streams.md) for system packages.
+**Source installation.** Extract the source archive from [v1.0.1](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.0.1). Open its root directory and activate a Python 3.10+ virtual environment. For streams, use MSVC x64 with the Windows SDK or g++ 11 or newer. See the [Linux walkthrough](docs/linux-streams.md) for system packages.
 
 ```sh
 python -m pip install -e ".[cuda]"
@@ -195,7 +195,7 @@ The stream tuner exercises the same path as a regular CLI screen. Retune when yo
 
 Use `--throughput` to run a different 512-start, 60-step search and save completed work as you go. It generates fewer mutations and reuses some gradients for small ligands. Check pose recovery or enrichment on your target before a large run. **Both `--throughput` and `--resume` are off by default.**
 
-[Set up CUDA](#1-set-up-cuda) with the v1.0.0 bundle or source installation. Put prepared ligand PDBQTs directly in `ligands/` and keep the receptor outside it. From the bundle or source root, try the included 1IEP receptor and a fresh output directory.
+[Set up CUDA](#1-set-up-cuda) with the v1.0.1 bundle or source installation. Put prepared ligand PDBQTs directly in `ligands/` and keep the receptor outside it. From the bundle or source root, try the included 1IEP receptor and a fresh output directory.
 
 ```sh
 shoal --throughput --backend cuda --device 0 --warp-reduce --receptor examples/1iep/receptor.pdbqt --config examples/1iep/box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --seed 42 --workers 1 --streams 8 --batch 64 --out-dir screen-1iep
@@ -204,6 +204,8 @@ shoal --throughput --backend cuda --device 0 --warp-reduce --receptor examples/1
 Eight streams is an example. For a full library, [tune with `shoal autotune --throughput`](docs/stream-tuning.md#tune-the-throughput-search) first. Use the recommended positive stream count and batch cap in the screening command.
 
 **Keep all inputs unchanged, even ligands that have yet to run.** If interrupted, keep the entire output directory, including `.shoal/`, and rerun the same command with `--resume` appended. Shoal verifies the ordered paths, receptor, configuration, search settings and contents of committed ligands. It cannot detect edits to unstarted ligands at the same paths.
+
+Resume with the same Shoal build that started the screen. On Windows, v1.0.1 recovers empty pose files left by a forced stop before the final score table is written. See the [recovery guide](docs/throughput.md#resume-after-an-interruption) for screens started under v1.0.0.
 
 On completion, open `screen-1iep/scores.csv` and follow each `pose_path` to the individual PDBQT in a `part-*` subdirectory. See the [two-ligand example, input requirements and recovery instructions](docs/throughput.md).
 
@@ -249,7 +251,7 @@ For the checkpointed search, use the [throughput pilot](docs/stream-tuning.md#tu
 
 ## Experimental CUDA backend
 
-[Set up CUDA for the v1.0.0 bundle or source installation](#1-set-up-cuda) on Windows or Linux x86-64 with a CUDA 12.9-compatible NVIDIA driver. When moving a bundle, keep `cuda-runtime/` and `_internal/` with the executable.
+[Set up CUDA for the v1.0.1 bundle or source installation](#1-set-up-cuda) on Windows or Linux x86-64 with a CUDA 12.9-compatible NVIDIA driver. When moving a bundle, keep `cuda-runtime/` and `_internal/` with the executable.
 
 Check the GPU, then run the prepared example:
 
@@ -330,7 +332,7 @@ Use the box and residue IDs appropriate for your receptor. Every output model in
 
 ## Build from source
 
-Download and extract the **Source code** archive from [Shoal v1.0.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.0.0). Open a terminal in the directory containing `pyproject.toml` and activate a Python 3.10+ virtual environment. Release builds use Python 3.12.
+Download and extract the **Source code** archive from [Shoal v1.0.1](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.0.1). Open a terminal in the directory containing `pyproject.toml` and activate a Python 3.10+ virtual environment. Release builds use Python 3.12.
 
 For CUDA streams or `--throughput`, follow [the source installation for CUDA](#1-set-up-cuda). For OpenCL on Windows or Linux, run the following.
 

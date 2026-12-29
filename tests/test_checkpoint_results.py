@@ -423,3 +423,68 @@ def test_native_encoder_and_exclusive_batch_publication(tmp_path):
         formatter.publish([(destinations[0][0], b"other bytes")])
     assert Path(destinations[0][0]).read_bytes() == destinations[0][1]
     assert not list(tmp_path.glob(".shoal-*"))
+
+
+def test_checkpoint_keeps_completed_empty_output_as_conflict(screen):
+    """A final scores.csv means an empty pose was modified after publication."""
+    args, jobs = screen
+    with _run(args, jobs) as run:
+        run.save(*_batch(jobs))
+        run.finish()
+    path = Path(run.records[jobs[0][0]][0])
+    path.write_bytes(b"")
+    args.resume = True
+    with pytest.raises(ValueError, match="differs from checkpoint"):
+        with _run(args, jobs):
+            pytest.fail("A completed output was replaced")
+    assert path.read_bytes() == b""
+    assert not list((args.out_dir / ".shoal").glob("empty-*"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows interrupted CREATE_NEW")
+def test_resume_empty_committed_poses(screen):
+    """Two interrupted writers can leave empty names in separate parts."""
+    args, jobs = screen
+    with _run(args, jobs) as run:
+        for job in jobs[:2]:
+            run.save(*_batch([job]))
+    paths = [Path(run.records[src][0]) for src, _ in jobs[:2]]
+    expected = [p.read_bytes() for p in paths]
+    for path in paths:
+        path.write_bytes(b"")
+    args.resume = True
+    with _run(args, jobs) as resumed:
+        assert [p.read_bytes() for p in paths] == expected
+        assert list(resumed.records) == [src for src, _ in jobs[:2]]
+        resumed.save(*_batch(jobs[2:]))
+        resumed.finish()
+    backups = list((args.out_dir / ".shoal").glob("empty-*/*"))
+    assert sorted(p.name for p in backups) == sorted(p.name for p in paths)
+    assert all(p.read_bytes() == b"" for p in backups)
+    with _run(args, jobs) as complete:
+        complete.finish()
+    assert [p.read_bytes() for p in paths] == expected
+
+
+@pytest.mark.parametrize("conflict", ["untracked", "nonempty", "input", "linked"])
+def test_validate_before_empty_repair(screen, conflict):
+    """An empty file must not bypass other checkpoint integrity checks."""
+    args, jobs = screen
+    with _run(args, jobs) as run:
+        run.save(*_batch(jobs[:2]))
+    first, other = [Path(run.records[src][0]) for src, _ in jobs[:2]]
+    first.write_bytes(b"")
+    if conflict == "untracked":
+        other.with_name("stray.pdbqt").write_bytes(b"")
+    elif conflict == "nonempty":
+        other.write_bytes(b"X")
+    elif conflict == "input":
+        Path(jobs[1][0]).write_bytes(b"changed")
+    else:
+        os.link(first, args.out_dir / "hardlink")
+    args.resume = True
+    with pytest.raises(ValueError, match="differs|unexpected|Unexpected|changed"):
+        with _run(args, jobs):
+            pytest.fail("Accepted conflicting files")
+    assert first.read_bytes() == b""
+    assert not list((args.out_dir / ".shoal").glob("empty-*"))

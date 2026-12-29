@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, mkdtemp
 
 import numpy as np
 
@@ -349,6 +349,7 @@ class Results:
     def _recover(self):
         """Verify committed inputs and outputs in job order before any repairs."""
         missing = set()
+        empty = []
         for index, record in enumerate(self._journal()):
             if record is None:
                 continue
@@ -359,7 +360,15 @@ class Results:
             if not _check_path(path):
                 missing.add(index)
             elif _digest(path) != pose_digest:
-                raise ValueError(f"Existing output differs from checkpoint: {path}")
+                # A Windows process can be killed between CREATE_NEW and
+                # marking the handle for rollback. Only an empty, committed
+                # path in an unfinished run can be such a placeholder.
+                info = os.lstat(path)
+                if (os.name != "nt" or info.st_size or info.st_nlink != 1
+                        or _check_path(self.summary)):
+                    raise ValueError(f"Existing output differs from checkpoint: {path}")
+                empty.append((path, info))
+                missing.add(index)
             self.records[key] = (path, score)
 
         expected = {path for path, _ in self.records.values()}
@@ -370,6 +379,9 @@ class Results:
                         raise ValueError(f"Unexpected pose in checkpoint directory: {entry.path}")
         if _check_path(self.summary):
             self._scores(verify=True)
+
+        if empty:
+            self._preserve_empty(empty)
 
         # Reread only if needed. Retain no library-sized collection of pose bytes.
         if missing:
@@ -385,6 +397,26 @@ class Results:
         if not getattr(self.args, "quiet", False):
             cli._log(f"Recovered {len(self.records)} committed poses. "
                      f"Remaining inputs: {len(self.jobs) - len(self.records)}")
+
+    def _preserve_empty(self, empty):
+        """Move interrupted Windows placeholders aside only after full validation."""
+        folder = Path(mkdtemp(dir=self.stage, prefix="empty-"))
+        for path, original in empty:
+            if not _check_path(path):
+                continue  # Already missing. The journal will supply its bytes.
+            info = os.lstat(path)
+            if info.st_size or info.st_nlink != 1 or not os.path.samestat(original, info):
+                raise ValueError(f"Existing output differs from checkpoint: {path}")
+            # Keep the original even in a race. Windows rename and replay
+            # both refuse an existing destination. Never truncate in place.
+            saved = folder / Path(path).name
+            os.rename(path, saved)
+            moved = os.lstat(saved)
+            if (not _check_path(saved) or moved.st_size or moved.st_nlink != 1
+                    or not os.path.samestat(original, moved)):
+                raise ValueError(f"Output changed during recovery of {path}, saved at {saved}")
+        if not getattr(self.args, "quiet", False):
+            cli._log(f"Preserved empty Windows pose files in {folder}")
 
     def _scores(self, *, verify):
         """Validate an existing report or exclusively publish the ordered score table."""
