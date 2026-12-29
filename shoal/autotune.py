@@ -1,9 +1,22 @@
-"""Measure the batch settings of an explicitly requested ligand-screen pilot."""
+"""Measure the batch settings of an explicitly requested ligand-screen pilot.
+
+Example for the checkpointed search (enter as one command)
+
+    shoal autotune --throughput --backend cuda --warp-reduce --starts 512 --steps 60
+        --num-modes 1 --receptor examples/1iep/receptor.pdbqt --config examples/1iep/box.txt
+        --ligand-dir ligands --sample-size 2048 --report throughput-tuning.json
+
+This tests counts 1 through 20 when the sample can fill every stream at a given batch cap.
+Each trial starts fresh, including the first successful layout used for verification.
+The three fastest successful layouts run again in reverse rank order, then in
+forward order. The lowest median wall time across all three trials wins.
+"""
 
 from argparse import BooleanOptionalAction, Namespace
 from contextlib import contextmanager, nullcontext
 import csv
 from functools import partial
+from hashlib import sha256
 from itertools import product
 import json
 from math import isfinite
@@ -40,7 +53,8 @@ def add_options(parser):
                        help=f"require stream tuning and choose counts to test (default: 1–{_MAX_STREAMS})")
     group.add_argument("--worker-counts", type=int, nargs="+",
                        help="also compare these conventional process counts during stream tuning, "
-                            "or set the worker grid for other screens (default there: 1 4 7 10 12)")
+                            "or set the worker grid for other screens (default there: 1 4 7 10 12). "
+                            "Unavailable with --throughput")
     group.add_argument("--batch-sizes", type=int, nargs="+",
                        help="ligands per batch (default: 16 32 64 for streams, 8 16 32 otherwise)")
     group.add_argument("--report", type=Path, help="optional path for a new JSON tuning report")
@@ -60,7 +74,7 @@ def _label(workers, batch, streams=None):
 
 @contextmanager
 def _trial_directory(workspace):
-    """Use identical absolute pose paths in every CSV, with fresh files for each run."""
+    """Start fresh, reusing absolute paths only for byte comparisons with the standard control."""
     if workspace is None:
         with TemporaryDirectory(prefix="shoal-tune-") as folder:
             yield Path(folder)
@@ -98,13 +112,54 @@ def _verify_outputs(summary, jobs, setting):
             raise ValueError(f"Pose for {ligand} differs from the conventional control for {_label(*setting)}")
 
 
-def _trial(args, center, size, ligands, search, num_modes, gnina, workers, batch, streams=0, *, workspace=None):
+def _verify_throughput(summary, jobs, reference):
+    """Compare scores and pose digests in input order, allowing writer directories to vary.
+
+    Keep only a digest per pose so the first successful trial's checkpoint can be
+    discarded before the next trial. The ordered CSV must account for every pose.
+    """
+    folder = summary.parent
+    files = set(folder.rglob("*.pdbqt"))
+    if not summary.is_file() or len(files) != len(jobs):
+        raise ValueError("Expected scores.csv and one throughput pose per sampled ligand")
+    root = folder.resolve()
+    first = not reference
+    with summary.open(encoding="utf-8", newline="") as stream:
+        rows = csv.reader(stream, strict=True)
+        if tuple(next(rows, ())) != _SCORE_COLUMNS:
+            raise ValueError("Invalid throughput score header")
+        for (ligand, expected), row in zip(jobs, rows, strict=True):
+            source, value, path, status, error, cnn = row
+            score = float(value)
+            pose = folder / path
+            if ((source, status, error, cnn) != (str(ligand), "ok", "", "")
+                    or not isfinite(score)):
+                raise ValueError(f"Incomplete throughput score for {ligand}")
+            if (pose.name != expected.name or pose not in files or not pose.is_file()
+                    or not pose.resolve().is_relative_to(root) or not pose.stat().st_size):
+                raise ValueError(f"Invalid throughput pose for {ligand}")
+            files.remove(pose)
+            result = score, sha256(pose.read_bytes()).digest()
+            if first:
+                reference[ligand] = result
+            elif reference.get(ligand) != result:
+                raise ValueError(f"Score or pose for {ligand} differs from the throughput reference")
+
+
+def _trial(args, center, size, ligands, search, num_modes, gnina, workers, batch, streams=0, *,
+           workspace=None, reference=None):
     """Time worker setup, docking and pose output with a disposable output directory."""
     trial_args = _trial_args(args, workers, batch, streams)
     label = _label(workers, batch, streams if args.tune_streams else None)
     with _trial_directory(workspace) as folder:
-        summary = folder / "scores.csv" if workspace is not None else None
-        jobs = [(ligand, folder / f"{index}.pdbqt") for index, ligand in enumerate(ligands)]
+        if args.throughput:
+            trial_args.out_dir = folder
+            trial_args.resume = False
+            summary = folder / "scores.csv"
+            jobs = [(ligand, folder / f"{ligand.stem}_out.pdbqt") for ligand in ligands]
+        else:
+            summary = folder / "scores.csv" if workspace is not None else None
+            jobs = [(ligand, folder / f"{index}.pdbqt") for index, ligand in enumerate(ligands)]
         shards = _worker_shards(jobs, workers, batch)
         start = perf_counter()
         try:
@@ -118,7 +173,13 @@ def _trial(args, center, size, ligands, search, num_modes, gnina, workers, batch
         if status or (summary is None and not all(path.is_file() for _, path in jobs)):
             _log(f"{label}: incomplete trial", error=True)
             return None
-        if summary is not None:
+        if args.throughput:
+            # Warm-up uses a smaller sample and never establishes the measured reference.
+            try:
+                _verify_throughput(summary, jobs, {} if reference is None else reference)
+            except (ValueError, csv.Error) as exc:
+                raise ValueError(f"{label}: {exc}") from exc
+        elif summary is not None:
             _verify_outputs(summary, jobs, (workers, batch, streams))
     return elapsed
 
@@ -152,11 +213,15 @@ def _report(args, search, gpu, sample_size, winner, measurements):
     }
     if args.tune_streams:
         successful = sum(t is not None for times in measurements.values() for t in times)
+        # The standard sweep always starts with a mandatory conventional control.
+        reference = next(key for key, times in measurements.items() if times[0] is not None)
         report["verification"] = {
-            "reference": settings(_CONTROL), "compared_trials": successful - 1,
-            "score_csv": "byte-identical",
+            "reference": settings(reference), "compared_trials": successful - 1,
+            "score_csv": "exact scores by ligand" if args.throughput else "byte-identical",
             "poses_per_trial": sample_size, "pose_files": "byte-identical",
         }
+        if args.throughput:
+            report["search"]["throughput"] = True
     with open_output(args.report, overwrite=False) as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")
@@ -164,14 +229,16 @@ def _report(args, search, gpu, sample_size, winner, measurements):
 
 def _use_streams(args, count):
     """Share the docking preflight. Only automatic selection can fall back to workers."""
+    if args.throughput and (args.tune_streams is False or args.worker_counts):
+        raise ValueError("--throughput tunes CUDA streams only. Omit --no-tune-streams and --worker-counts")
     if args.tune_streams is False and args.stream_counts:
         raise ValueError("--stream-counts conflicts with --no-tune-streams")
-    required = args.tune_streams or args.stream_counts
+    required = args.throughput or args.tune_streams or args.stream_counts
     if args.tune_streams is False or (not required and args.backend != "cuda"):
         return False
     try:
         cli._stream_requirements(_trial_args(args, 1, _CONTROL[1], 1))
-        if count < _CONTROL[1]:
+        if not args.throughput and count < _CONTROL[1]:
             raise ValueError("--tune-streams needs at least 64 distinct ligands to fill the control batch")
         if any(not 2 <= cap <= 64 for cap in args.batch_sizes or ()):
             raise ValueError("Stream tuning needs --batch-sizes between 2 and 64")
@@ -185,7 +252,7 @@ def _use_streams(args, count):
 
 def _candidates(args, count):
     """Only measure layouts with enough ligands to fill each worker or stream once."""
-    if not args.tune_streams:
+    if not args.tune_streams and not args.throughput:
         workers = sorted(set(args.worker_counts or _WORKER_COUNTS))
         batches = sorted(set(args.batch_sizes or _WORKER_BATCHES))
         return [(n, cap) for n, cap in product(workers, batches) if n * cap <= count]
@@ -198,6 +265,8 @@ def _candidates(args, count):
     if len(candidates) < len(batches) * len(streams):
         _log(f"Skipping layouts too large for this sample. Use at least {max(batches) * max(streams)} "
              "distinct ligands to fill the entire stream grid.")
+    if args.throughput:
+        return candidates
     for n, cap in product(sorted(set(args.worker_counts or ())), batches):
         if n * cap <= count and (n, cap, 0) != _CONTROL:
             candidates.append((n, cap, 0))
@@ -205,7 +274,7 @@ def _candidates(args, count):
 
 
 def tune(args, center, size, search, num_modes, gnina):
-    """Test a grid of scheduling settings and confirm the two fastest candidates."""
+    """Confirm the three fastest throughput layouts or the two fastest standard layouts."""
     grids = (args.worker_counts or (), args.batch_sizes or ())
     if (args.sample_size is not None and args.sample_size < 2) or any(value < 1 for grid in grids for value in grid):
         raise ValueError("Use at least two sampled ligands and positive worker counts and batch sizes")
@@ -233,37 +302,52 @@ def tune(args, center, size, search, num_modes, gnina):
     gpu = _device(args.device, args.backend)
     _log(f"Tuning {gpu.name} ({args.backend}) with {count} ligands, "
          f"{search.starts} starts, {search.steps} steps")
-    if args.tune_streams:
+    if args.throughput:
+        _log("Checking throughput scores and pose bytes against the first successful CUDA stream layout.")
+    elif args.tune_streams:
         _log("Checking CUDA streams in one process against a conventional one-worker reference. "
              "Each successful trial must match its scores and poses byte for byte.")
-    # The streaming kernels have their own compilation cache. Warm both paths
-    # before timing so the first random stream count does not pay for compilation.
+    # Warm only the execution paths measured by this search.
     warmup = sample[:8]
-    for streams in ((0, 1) if args.tune_streams else (0,)):
-        if _trial(args, center, size, warmup, search, num_modes, gnina, 1, len(warmup), streams) is None:
+    if args.throughput:
+        warm_layouts = [candidates[0]]
+    else:
+        warm_streams = (0, 1) if args.tune_streams else (0,)
+        warm_layouts = [(1, len(warmup), n) for n in warm_streams]
+    for layout in warm_layouts:
+        if _trial(args, center, size, warmup, search, num_modes, gnina, *layout) is None:
             raise ValueError("Calibration warm-up failed. Check the input files and GPU output above")
 
+    # Start with the smallest requested layout that fits, without measuring it twice.
+    first = candidates.pop(0) if args.throughput else _CONTROL
     rng.shuffle(candidates)
     if args.tune_streams:
-        candidates.insert(0, _CONTROL)
-    check = TemporaryDirectory(prefix="shoal-check-") if args.tune_streams else nullcontext()
+        candidates.insert(0, first)
+    check = TemporaryDirectory(prefix="shoal-check-") if args.tune_streams and not args.throughput else nullcontext()
     with check as workspace:
-        trial = partial(_trial, args, center, size, sample, search, num_modes, gnina, workspace=workspace)
-        winner, measurements = _sweep(candidates, trial, count)
+        trial = partial(_trial, args, center, size, sample, search, num_modes, gnina,
+                        workspace=workspace, reference={} if args.throughput else None)
+        winner, measurements = _sweep(candidates, trial, count, throughput=args.throughput)
 
     rate = count / median(measurements[winner])
     flags = f"--workers {winner[0]} --batch {winner[1]}"
     if args.tune_streams:
         flags += f" --streams {winner[2]} --backend cuda --warp-reduce"
         flags += f" --starts {search.starts} --steps {search.steps} --num-modes {num_modes}"
+        if args.throughput:
+            flags += " --throughput"
     _log(f"Recommended: {flags} ({rate:.2f} ligands/s, median of 3 trials)")
     if args.report:
         _report(args, search, gpu, count, winner, measurements)
     return 0
 
 
-def _sweep(candidates, trial, count):
-    """Run the pilot and repeat its two fastest successful configurations."""
+def _sweep(candidates, trial, count, *, throughput=False):
+    """Retest finalists in reverse and forward order and rank complete triples by median."""
+    def rank(key, seconds):
+        """Preserve pilot order for throughput ties and layout order for standard ties."""
+        return seconds if throughput else (seconds, key)
+
     measurements = {}
     for key in candidates:
         elapsed = trial(*key)
@@ -279,19 +363,20 @@ def _sweep(candidates, trial, count):
         raise ValueError("All CUDA stream trials failed. Check the optional native build and GPU output")
 
     successful = sorted((key for key in measurements if measurements[key][0] is not None),
-                        key=lambda key: (measurements[key][0], key))
+                        key=lambda key: rank(key, measurements[key][0]))
     if not successful:
         raise ValueError("All tuning trials failed. Check the GPU output and try smaller batches or fewer workers")
 
-    finalists = successful[:2]
+    finalists = successful[:3 if throughput else 2]
     for order in (finalists[::-1], finalists):
         for key in order:
             times = measurements[key]
-            if None not in times:
+            # Finish both throughput passes even if a reverse-order retest failed.
+            if throughput or None not in times:
                 times.append(trial(*key))
     confirmed = [key for key in finalists if None not in measurements[key]]
     if not confirmed:
         raise ValueError("The fastest configurations failed on repeat. Try smaller batches or fewer workers")
 
-    winner = min(confirmed, key=lambda key: (median(measurements[key]), key))
+    winner = min(confirmed, key=lambda key: rank(key, median(measurements[key])))
     return winner, measurements

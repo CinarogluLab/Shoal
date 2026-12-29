@@ -65,6 +65,9 @@ def main():
             "--specpath", build, "--add-data", f"{ROOT / 'shoal' / 'docking.cl'}:shoal",
             "--add-data", f"{ROOT / 'shoal' / 'cuda_vectors.cuh'}:shoal",
             "--add-data", f"{ROOT / 'shoal' / 'survivors.cuh'}:shoal",
+            "--add-data", f"{ROOT / 'shoal' / 'stream_refine.cuh'}:shoal",
+            "--add-data", f"{ROOT / 'shoal' / 'receptor_bonds.cuh'}:shoal",
+            "--add-data", f"{ROOT / 'shoal' / 'receptor_tiles.cuh'}:shoal",
             "--collect-all", "pyopencl", "--exclude-module", "cuda",
         ]
         if host is not None:
@@ -85,7 +88,8 @@ def main():
     if host is not None and not (bundle / "_internal" / "native" / "build" / host.name).is_file():
         raise RuntimeError("Missing CUDA streaming helper in native bundle")
     # The help and version commands do not load the runtime-compiled GPU sources.
-    for kernel in ("docking.cl", "cuda_vectors.cuh", "survivors.cuh"):
+    for kernel in ("docking.cl", "cuda_vectors.cuh", "survivors.cuh", "stream_refine.cuh",
+                   "receptor_bonds.cuh", "receptor_tiles.cuh"):
         if (bundle / "_internal" / "shoal" / kernel).read_bytes() != (ROOT / "shoal" / kernel).read_bytes():
             raise RuntimeError(f"Incorrect GPU kernel in native bundle: {kernel}")
     executable = "shoal.exe" if system == "windows" else "shoal"
@@ -93,7 +97,8 @@ def main():
         shutil.copyfile(ROOT / name, bundle / name)
     # Keep the setup and tuning guides linked from the README available offline.
     (bundle / "docs").mkdir(exist_ok=True)
-    for guide in ("stream-tuning.md", "linux-streams.md", "development.md"):
+    for guide in ("stream-tuning.md", "linux-streams.md", "development.md",
+                  "throughput.md", "cuda-refinement.md"):
         shutil.copyfile(ROOT / "docs" / guide, bundle / "docs" / guide)
     shutil.copytree(ROOT / "examples", bundle / "examples",
                     ignore=shutil.ignore_patterns("__pycache__", "*_docked.pdbqt", "*_out.pdbqt"))
@@ -102,12 +107,19 @@ def main():
                         bundle / "LICENSE-Apple-OpenCL-bridge.txt")
     # Check the actual frozen CLI against this checkout, even on GPU-free runners.
     sys.path.insert(0, str(ROOT))
+    from shoal import __version__
     from shoal.engine import SCORING_FUNCTIONS
     help_text = subprocess.check_output([str(bundle / executable), "--help"], text=True)
     if "{" + ",".join(SCORING_FUNCTIONS) + "}" not in "".join(help_text.split()):
         raise RuntimeError("The frozen CLI is missing scoring choices")
-    subprocess.run([str(bundle / executable), "autotune", "--help"], check=True, stdout=subprocess.DEVNULL)
-    subprocess.run([str(bundle / executable), "--version"], check=True)
+    tuner = subprocess.check_output([str(bundle / executable), "autotune", "--help"], text=True)
+    version = subprocess.check_output([str(bundle / executable), "--version"], text=True).strip()
+    if __version__ not in version.split():
+        raise RuntimeError(f"Expected Shoal {__version__}, found {version}")
+    if ("--resume" not in help_text or "--throughput" not in help_text
+            or "--throughput" not in tuner or "--stream-counts" not in tuner):
+        raise RuntimeError("The frozen CLI is missing throughput or stream tuning options")
+    print(version)
     print(bundle / executable)
     if args.archive:
         path = target.parent / f"shoal-{system}-{architecture}"

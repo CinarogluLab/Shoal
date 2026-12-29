@@ -22,9 +22,9 @@ from .engine import (
 from .structure import Ligand
 
 
-# Shared with the CLI. Reseeding produces at most 48 + starts/2 + starts/16
-# poses, so both pilot budgets also fit the initial population allocation.
+# Both search policies fit their reseeded poses in the initial population allocation.
 _STREAM_BUDGETS = ((256, 60), (512, 60), (1024, 60), (2048, 60), (2048, 120))
+_THROUGHPUT_SCALES = ((2.0, 0.75), (1.4, 0.5), (1.0, 0.4))
 _MAX_POSES = 32768  # Total across jobs in a single relaxation launch.
 _MIB = 1 << 20
 _UPLOAD_BYTES = 4 * _MIB
@@ -32,7 +32,7 @@ _MAX_ATOMS, _MAX_TORSIONS = _SHAPES[-1]
 _MAX_ROW_BYTES = 4 * (3 + 3 * _MAX_ATOMS)
 
 
-def _validate(session, search, seed, cap, streams):
+def _validate(session, search, seed, cap, streams, throughput=False):
     """Enforce the kernel layout and supported fixed budgets before any enqueue."""
     if not supported_platform():
         raise ValueError("CUDA streaming requires Windows or Linux x86-64")
@@ -42,6 +42,8 @@ def _validate(session, search, seed, cap, streams):
             and "-DSHOAL_WARP_REDUCE" in session._build_options):
         raise ValueError("CUDA streaming requires ranked rigid Vina with warp reduction, "
                          "sorted batches, default weights and profiling disabled")
+    if throughput and (search.starts, search.steps) != (512, 60):
+        raise ValueError("CUDA throughput search requires --starts 512 --steps 60")
     refinement = search.rounds, search.finalists, search.refine_steps
     if (search.staged is not False or refinement != (3, 48, 54)
             or (search.starts, search.steps) not in _STREAM_BUDGETS):
@@ -161,14 +163,16 @@ class _Stream:
         ctypes.memmove(array.ctypes.data, address, array.nbytes)
 
 
-def stream_jobs(session, batches, search, seed, cap, streams):
+def stream_jobs(session, batches, search, seed, cap, streams, throughput=False):
     """Yield (group, results) for prepared (ligand, source, path) groups.
 
     Results correspond to the original items within a group. The caller
     requests one mode per ligand and must keep the session alive and idle.
+    At 512 starts and 60 steps, throughput=True opts into a different search
+    with fewer offspring and less frequent force evaluations for small ligands.
     Close the iterator on early exit to release private GPU resources promptly.
     """
-    _validate(session, search, seed, cap, streams)
+    _validate(session, search, seed, cap, streams, throughput=throughput)
     session.prepare_maps()
     session.context.synchronize()
     budget = _memory_budget(session, search, cap, streams)
@@ -199,7 +203,7 @@ def stream_jobs(session, batches, search, seed, cap, streams):
         lanes = []
         for _ in range(streams):
             context = _Stream(session, budget, cap, resources, drains)
-            lane = _Lane(session, context, programs, search, int(seed))
+            lane = _Lane(session, context, programs, search, int(seed), throughput=throughput)
             graphs.callback(_release_all, session._api, session._api.driver.cuGraphExecDestroy,
                             lane.graphs.values())
             lanes.append(lane)
@@ -255,18 +259,31 @@ def _geometry(ligands):
     return block, spans, peer_counts
 
 
-def _draw_table(rng, starts, center, size, torsions, history):
-    """Generate one round in exactly the draw order of DockingSession._dock_batch.
+def _offspring_counts(starts, throughput):
+    """Keep the draw table, device launch and next population sizes in agreement."""
+    if throughput:
+        return 128, 32
+    mutations = starts // 2
+    return mutations, max(mutations // 8, 1)
+
+
+def _draw_table(rng, starts, center, size, torsions, history, throughput=False):
+    """Generate one round, preserving DockingSession._dock_batch draw order by default.
 
     Each double row is a parent index, translation delta, rotation quaternion
     and torsion deltas. The tail contains fresh float32 states converted to
     double exactly. The device applies the deltas to the selected parents.
     """
-    count = starts // 2
-    fresh = max(count // 8, 1)
-    radius, angle = (1.8, 0.65) if len(history) % 2 else (0.9, 0.36)
+    count, fresh = _offspring_counts(starts, throughput)
     table = np.zeros((count + fresh, 8 + torsions), np.float64)
-    table[:count, 0] = rng.choice(history[-1], size=count)
+    if throughput:
+        radius, angle = _THROUGHPUT_SCALES[len(history) - 1]
+        # Parents are ranked best first. Draw six rows in this order for seed reproducibility.
+        draws = rng.choice(history[-1], size=(6, count))
+        table[:count, 0] = draws.min(axis=0)
+    else:
+        radius, angle = (1.8, 0.65) if len(history) % 2 else (0.9, 0.36)
+        table[:count, 0] = rng.choice(history[-1], size=count)
     table[:count, 1:4] = rng.normal(0, radius, (count, 3))
     axis = rng.normal(size=(count, 3))
     axis /= np.linalg.norm(axis, axis=1, keepdims=True)
@@ -280,18 +297,37 @@ def _draw_table(rng, starts, center, size, torsions, history):
     return table
 
 
+def _full_grid(shape, counts, limit, exact):
+    """The block-cooperative grid kernel requires eight live poses per block."""
+    return (not exact and shape in ((32, 8), (48, 12)) and max(counts) <= limit
+            and all(count % 8 == 0 for count in counts))
+
+
 class _Lane(DockingSession):
     """An isolated set of mutable state for one in-flight group at a time."""
 
-    def __init__(self, session, context, programs, search, seed):
+    def __init__(self, session, context, programs, search, seed, throughput=False):
         # As with fork_queue(), retain the shared map/receptor buffers. Rebind
         # every kernel used here, including the uncertain-distance fallback.
         self.__dict__.update(vars(session))
         self.context = context
         self.queue = self._api.CommandQueue(context)
+        self._throughput = throughput
         self._build_options = [*session._build_options, "-DSHOAL_CUDA_PIPELINE"]
+        if throughput:
+            # NVRTC options are part of the cubin cache key. Keep the packed source prefix
+            # intact so the backend still selects its eight-warp stream kernels.
+            self._build_options.append("-DSHOAL_THROUGHPUT")
+        # Use a private source variant. The session and the largest shape
+        # always take the original index lists, including on other streams.
+        if self._stream_contacts is not None and (search.starts, search.steps) == (512, 60):
+            self._source = ("#define SHOAL_PACKED_CONTACTS\n#define SHOAL_CONTACT_WIDTH 4.0f\n"
+                            + self._source)
+        else:
+            self._stream_contacts = None
         self._programs = programs
         self._kernels = {}
+        self._grid_kernels = {}
         # The shape-independent pipeline kernels live in a specialized module.
         self._kernels_for(_SHAPES[0])
         self.program = copy(programs[_SHAPES[0]])
@@ -354,7 +390,8 @@ class _Lane(DockingSession):
             if previous not in self.rng_states:
                 self._draw(*previous)
             rng.bit_generator.state = self.rng_states[previous]
-            data = _draw_table(rng, starts, self.center, self.size, torsions, history)
+            data = _draw_table(rng, starts, self.center, self.size, torsions, history,
+                               throughput=self._throughput)
         else:
             data = _random_states(rng, starts, self.center, self.size, torsions)
         if len(self.rng_states) >= 128:
@@ -385,8 +422,7 @@ class _Lane(DockingSession):
 
     def _children(self, packet, stride, widths, counts, histories):
         """Build parents, mutated offspring and fresh states in the input slot."""
-        mutations = self.search.starts // 2
-        fresh = max(mutations // 8, 1)
+        mutations, fresh = _offspring_counts(self.search.starts, self._throughput)
         target = self.search.finalists
         plan = []
         keep_alive = []  # A table evicted during this loop may still be in the plan.
@@ -434,12 +470,21 @@ class _Lane(DockingSession):
         steps = self.search.refine_steps if exact else self.search.steps
         limit = _MAX_POSES // len(jobs)
         longest = max(counts)
+        tiles = self._tile_offsets, self._tile_atoms, self._tiles
+        if self._stream_contacts is not None and shape != _SHAPES[-1]:
+            tiles = self._stream_contacts
+            if _full_grid(shape, counts, limit, exact):
+                # Bind on this lane only. Kernel argument packs are mutable.
+                relax = self._grid_kernels.get(shape)
+                if relax is None:
+                    relax = self._api.Kernel(self._programs[shape], "relax_grid")
+                    self._grid_kernels[shape] = relax
         for start in range(0, longest, limit):
             size = min(limit, longest - start)
             relax(self.queue, (size * _WIDTH, len(jobs)), (_WIDTH, 1),
                   initial, state, scores, positions, *buffers, self._maps, self._receptor,
-                  self._tile_offsets, self._tile_atoms, self._origin, np.float32(1 / self.spacing),
-                  self._dims, self._tiles, np.int32(steps), np.float32(rate), np.int32(exact),
+                  tiles[0], tiles[1], self._origin, np.float32(1 / self.spacing),
+                  self._dims, tiles[2], np.int32(steps), np.float32(rate), np.int32(exact),
                   np.int32(start), metadata)
         return jobs, metadata, state, scores, positions
 

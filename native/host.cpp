@@ -164,44 +164,104 @@ static int write_new(const char* name, const std::string& out) {
 }
 #endif
 
+// Use one serializer for ordinary output and recoverable checkpoints.
+static bool build_model(std::string& out, const char* raw, int length, const char* header,
+                        const float* coords, int atoms) {
+    if (!raw || !header || !coords || atoms < 1 || atoms > max_atoms
+        || length < 1 || length >= max_bytes) return false;
+#ifdef _WIN32
+    const auto header_size = strnlen_s(header, 2048);
+#else
+    const auto header_size = strnlen(header, 2048);
+#endif
+    if (header_size == 2048) return false;
+    out.reserve(length + header_size + 256);
+    out.append(header, header_size);
+    int a = 0;
+    std::string_view input(raw, static_cast<size_t>(length));
+    while (!input.empty()) {
+        const auto s = next_line(input);
+        if (atom_line(s)) {
+            if (s.size() < 54 || a >= atoms) return false;
+            out.append(s.data(), 30);
+            for (int d = 0; d < 3; ++d) {
+                if (!fixed8(out, coords[3*a + d])) return false;
+            }
+            out.append(s.data() + 54, s.size() - 54);
+            ++a;
+        } else {
+            out.append(s.data(), s.size());
+        }
+        out.append(newline);
+    }
+    if (a != atoms) return false;
+    out.append("ENDMDL").append(newline);
+    return true;
+}
+
 // Status 0 requests Python fallback before a file has been opened. A negative
 // status is a file error and must not cause a second write attempt.
 PUBLIC int emit_top(const PathChar* name, const char* raw, int length, const char* header,
                     const float* coords, int atoms) noexcept {
-    if (!name || !raw || !header || !coords || atoms < 1 || atoms > max_atoms
-        || length < 1 || length >= max_bytes) return 0;
+    if (!name) return 0;
     try {
-#ifdef _WIN32
-        const auto header_size = strnlen_s(header, 2048);
-#else
-        const auto header_size = strnlen(header, 2048);
-#endif
-        if (header_size == 2048) return 0;
         std::string out;
-        out.reserve(length + header_size + 256);
-        out.append(header, header_size);
-        int a = 0;
-        std::string_view input(raw, static_cast<size_t>(length));
-        while (!input.empty()) {
-            const auto s = next_line(input);
-            if (atom_line(s)) {
-                if (s.size() < 54 || a >= atoms) return 0;
-                out.append(s.data(), 30);
-                for (int d = 0; d < 3; ++d) {
-                    if (!fixed8(out, coords[3*a + d])) return 0;
-                }
-                out.append(s.data() + 54, s.size() - 54);
-                ++a;
-            } else {
-                out.append(s.data(), s.size());
-            }
-            out.append(newline);
-        }
-        if (a != atoms) return 0;
-        out.append("ENDMDL").append(newline);
+        if (!build_model(out, raw, length, header, coords, atoms)) return 0;
         return write_new(name, out);
     } catch (...) {
         // Do not propagate allocation failures across the C ABI.
         return 0;
     }
+}
+
+// Return the uncompressed pose byte count for the journal, or zero on failure.
+PUBLIC int format_top(char* dst, int cap, const char* raw, int length, const char* header,
+                      const float* coords, int atoms) noexcept {
+    if (!dst || cap <= 0) return 0;
+    try {
+        std::string out;
+        if (!build_model(out, raw, length, header, coords, atoms)
+            || out.size() > static_cast<size_t>(cap)) return 0;
+        out.copy(dst, out.size());
+        return static_cast<int>(out.size());
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Publish each committed pose exclusively. Use a protected Windows handle or
+// Linux staging file. The journal remains authoritative for missing outputs.
+static bool publish_pose(const PathChar* name, const std::string& out) {
+#ifdef _WIN32
+    // Mark the new file for rollback before writing. With no sharing,
+    // a second process cannot read an incomplete record. Clear the flag
+    // only after a successful full write, then make the file available.
+    HANDLE h = CreateFileW(name, GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FILE_DISPOSITION_INFO rollback{TRUE}, keep{FALSE};
+    DWORD done = 0;
+    const bool ok = SetFileInformationByHandle(h, FileDispositionInfo, &rollback, sizeof(rollback))
+                 && WriteFile(h, out.data(), static_cast<DWORD>(out.size()), &done, nullptr)
+                 && done == out.size()
+                 && SetFileInformationByHandle(h, FileDispositionInfo, &keep, sizeof(keep));
+    return CloseHandle(h) && ok;
+#else
+    return write_new(name, out) == 1;
+#endif
+}
+
+// Publish a journaled writer block outside the GIL. Report the successful prefix.
+PUBLIC int publish_many(int count, const PathChar** paths, const char** data,
+                        const int* sizes) noexcept {
+    if (!paths || !data || !sizes || count < 1 || count > 64) return 0;
+    for (int i = 0; i < count; ++i) {
+        try {
+            if (!paths[i] || !data[i] || sizes[i] <= 0 || sizes[i] > 140000
+                || !publish_pose(paths[i], std::string(data[i], sizes[i]))) return i;
+        } catch (...) {
+            return i;
+        }
+    }
+    return count;
 }

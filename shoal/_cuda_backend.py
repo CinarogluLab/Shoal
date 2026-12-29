@@ -9,7 +9,30 @@ from tempfile import NamedTemporaryFile
 from threading import local
 from types import SimpleNamespace
 
+import numpy as np
 from cuda.bindings import driver, nvrtc
+
+
+# The shared engine uses these flag values to mark allocations and check
+# mutability. CUDA itself manages all four allocation cases via the driver.
+mem_flags = SimpleNamespace(READ_WRITE=1, WRITE_ONLY=2, READ_ONLY=4, COPY_HOST_PTR=32)
+
+
+class cltypes:
+    """Four-component CUDA arguments with the same byte layout as OpenCL."""
+
+    _int4 = np.dtype([((c, f"s{i}"), np.int32) for i, c in enumerate("xyzw")])
+    _float4 = np.dtype([((c, f"s{i}"), np.float32) for i, c in enumerate("xyzw")])
+
+    @staticmethod
+    def make_int4(x, y, z, w):
+        """Pack four signed 32-bit dimension or tile values."""
+        return np.array((x, y, z, w), dtype=cltypes._int4)
+
+    @staticmethod
+    def make_float4(x, y, z, w):
+        """Pack four single-precision coordinate values."""
+        return np.array((x, y, z, w), dtype=cltypes._float4)
 
 
 _active = local()
@@ -243,6 +266,30 @@ def _pack_pose_warps(source, warps):
     return source[:start] + kernels
 
 
+def _stream_kernels(source):
+    """Specialize only rigid, packed, eight-warp batches. Keep the single-pose kernel."""
+    if "#define MAX_ATOMS 32\n" in source:
+        body = Path(__file__).with_name("stream_refine.cuh").read_text(encoding="utf-8")
+        start = source.index('extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(')
+        end = source.index("\n}", start) + 2
+        return (source[:start] + body + "\n#define SHOAL_GRID_PASS\n" + body
+                + "\n#undef SHOAL_GRID_PASS\n" + source[end:])
+    if "#define MAX_ATOMS 48\n" in source:
+        # Keep the existing multi-atom loop for larger ligands. Eliminate
+        # the receptor-atom branch only in the grid entry point.
+        start = source.index('extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(')
+        end = source.index("\n}", start) + 2
+        grid = source[start:end].replace("void relax_batch(", "void relax_grid(")
+        grid = grid.replace("int iterations, float rate, int exact,",
+                            "int requested_steps, float rate, int direct,")
+        grid = grid.replace("int warp = threadIdx.y;",
+                            "constexpr int exact = 0, iterations = 60;\n    int warp = threadIdx.y;")
+        if "int requested_steps" not in grid or "constexpr int exact" not in grid:
+            raise RuntimeError("Could not specialize the CUDA grid pass")
+        return source + "\n" + grid + "\n"
+    return source
+
+
 def _cuda_source(source, warps):
     """Translate the limited OpenCL dialect in docking.cl to CUDA C++."""
     source = re.sub(r"\((float[2348]|int[234]|uint2)\)\(", r"\1(", source)
@@ -276,6 +323,8 @@ def _cuda_source(source, warps):
     source = source[:start] + "        value += __shfl_xor_sync(0xffffffffu, value, offset);" + source[end:]
     if warps > 1:
         source = _pack_pose_warps(source, warps)
+        if source.startswith("#define SHOAL_PACKED_CONTACTS"):
+            source = _stream_kernels(source)
     header = Path(__file__).with_name("cuda_vectors.cuh").read_text(encoding="utf-8")
     source += "\n" + Path(__file__).with_name("survivors.cuh").read_text(encoding="utf-8")
     return header + "\n" + source
@@ -316,6 +365,8 @@ class Program:
         self.source = source
         self.functions = {}
         self.warps = int(os.environ.get("SHOAL_CUDA_POSES_PER_BLOCK", "2"))
+        if source.startswith("#define SHOAL_PACKED_CONTACTS"):
+            self.warps = 8
         if self.warps not in (1, 2, 4, 8):
             raise ValueError("SHOAL_CUDA_POSES_PER_BLOCK must be 1, 2, 4, or 8")
 
@@ -343,7 +394,7 @@ class Kernel:
 
     def __init__(self, program, name):
         self.function = _checked(driver.cuModuleGetFunction(program.module, name.encode()))
-        self.warps = program.warps if name in ("relax", "relax_batch") else 1
+        self.warps = program.warps if name in ("relax", "relax_batch", "relax_grid") else 1
         self.arguments = None
 
     def __call__(self, queue, global_size, local_size, *args):

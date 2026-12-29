@@ -1,10 +1,14 @@
 # Linux x86-64 CUDA streaming
 
+Using the precompiled v1.0.0 Linux bundle? Run `./shoal install-cuda` once
+from the extracted folder, then follow the [CUDA guide](throughput.md#precompiled-bundle).
+The build and test steps below are for source installations.
+
 ## Build and check the CPU host
 
 Use a writable source directory on Ubuntu 22.04 or 24.04 x86-64, Python 3.10 or 3.12
 and g++ 11 or newer. Run from the source root in Bash. Use sudo for apt-get
-if needed. The editable install keeps the loader next to this checkout's
+if needed. The editable install keeps the loader next to the source tree's
 `native/build/shoal_cuda_host.so`. Rebuild on each target image. The package
 imports PyOpenCL even when using CUDA, so include the OpenCL loader.
 
@@ -24,6 +28,15 @@ PY="$PWD/.venv/bin/python"
 The helper uses C++17, `-O2 -fno-fast-math -ffp-contract=off`, PIC and a
 shared library. Set `CXX=g++-12` if needed. No nvcc or GPU is used by this
 build or CPU check. Windows keeps the same helper and MSVC `/fp:precise`.
+
+## Choose a search
+
+The steps below validate the standard streamed search. For the opt-in
+512/60 search, use the same native build and follow the
+[checkpointed example](throughput.md#try-the-two-example-ligands) and
+[throughput pilot](stream-tuning.md#tune-the-throughput-search).
+Keep each checkpoint on a local filesystem that supports SQLite locking
+and hard links. Compare results within the selected search.
 
 ## Validate on the separate GPU deployment
 
@@ -59,11 +72,11 @@ done
 ```
 
 Check each report for byte equivalence and successful timings at the
-intended settings. A null timing means that trial failed. The tuner uses
-one worker at batch caps 16, 32 and 64 with 1–20 streams and repeats the two fastest
-settings. See [stream tuning](stream-tuning.md) for wider worker sweeps.
+intended settings. A null timing means that trial failed. This standard pilot uses
+one worker at batch caps 16, 32 and 64 with 1–20 streams and retests the
+two fastest successful layouts twice each. See [stream tuning](stream-tuning.md) for wider worker sweeps.
 
-The supported budgets are 256/60, 512/60, 1024/60, 2048/60 and 2048/120. Keep rigid default Vina, warp reduction,
+The standard streaming budgets are 256/60, 512/60, 1024/60, 2048/60 and 2048/120. Keep rigid default Vina, warp reduction,
 one worker, one mode, default sorting and shapes, fixed refinement 3/48/54,
 a nonnegative seed, batch 2–64 and 1–20 streams. Use a separate fresh output
 directory on a local Linux filesystem for each screen. Overwrites use

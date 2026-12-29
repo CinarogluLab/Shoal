@@ -1,11 +1,18 @@
 # Tune CUDA streams on one GPU
 
+[Set up CUDA for v1.0.0](../README.md#1-set-up-cuda). For a precompiled
+bundle, use `.\shoal.exe` on Windows or `./shoal` on Linux in place of
+`shoal`. From source, use `shoal` or `python -m shoal`.
+
 Use a representative sample on an idle GPU. A stream is a queue of work
 inside one CUDA process. Batches on separate streams use the same receptor
 maps but have their own pose buffers. More streams can hide time spent
 moving data, until the GPU, host or file system becomes the limiting factor.
 
 ## Run a pilot
+
+The example and worker comparisons in this section use the **standard
+search**. If you plan to use `--throughput`, [tune that search separately](#tune-the-throughput-search).
 
 Follow the [stream setup](../README.md#maximize-gpu-throughput)
 first. Keep the receptor, box, library, GPU, seed and search settings the same
@@ -32,6 +39,8 @@ when comparing them. The conventional-only defaults are 1, 4, 7, 10 and 12
 workers at caps of 8, 16 and 32. Stream trials always use one process.
 
 ## How Shoal picks a configuration
+
+For a standard pilot, Shoal follows these steps.
 
 1. Shoal samples up to `--sample-size` distinct ligand files (default 2,048 for streams and 1,024 for workers).
    Stream tuning needs at least 64 files for the reference. Configurations
@@ -66,3 +75,47 @@ Keep the original search settings, device and seed. A winner with
 leading settings on a larger sample before committing a long screen.
 Retune after changing the GPU, host, storage, input distribution, backend,
 software version, starts or steps. Reuse the flags on equivalent machines.
+
+## Tune the throughput search
+
+Use a representative directory of prepared ligands and the same receptor,
+box, device and seed you intend to use for the full screen. The
+[two-ligand example](throughput.md#try-the-two-example-ligands) is too small
+for a useful pilot. To fill 20 streams at cap 64, supply at least 1,280
+distinct files. Use a new JSON report path.
+
+```sh
+shoal autotune --throughput --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --seed 42 --sample-size 2048 --report throughput.json
+```
+
+This pilot tests **only streamed configurations of the throughput search**.
+Each trial uses one worker and temporary checkpointed output. The default
+grid covers 1–20 streams and caps of 16, 32 and 64. Shoal skips layouts
+that cannot fill one batch per stream from the sample.
+
+The first successful timed layout supplies the reference. Each later trial
+must reproduce the ordered ligand list, exact scores and pose bytes. The
+tuner follows `pose_path` because the part directory can vary. A mismatch
+stops tuning. The pilot never switches to conventional workers.
+The tuner repeats the three fastest successful layouts twice, first in reverse
+order and then in forward order. It chooses the best median throughput
+across all three trials for each layout. The JSON report identifies the search
+with `search.throughput` and records the reference under `verification`.
+
+To narrow the grid, add `--stream-counts 1 2 3 4 --batch-sizes 16 32`.
+Omit `--worker-counts` and `--no-tune-streams`. The pilot takes candidate
+lists. Use a single positive `--streams` value and a single `--batch` value
+when you launch the full screen.
+
+The RTX 4090 example used eight streams and a batch cap of 64. Use the
+stream count and batch cap recommended for your own workload. Keep `--throughput` on the production
+command. Shoal does not automatically load the JSON report.
+
+```sh
+shoal --throughput --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --seed 42 --workers 1 --streams 8 --batch 64 --out-dir production-screen
+```
+
+Use a new output directory for the full run. To [resume an interrupted
+screen](throughput.md#resume-after-an-interruption), keep its original
+layout and add `--resume` to the screening command. A pilot has no
+production checkpoint to resume.
