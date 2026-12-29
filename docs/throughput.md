@@ -110,8 +110,8 @@ new screen.
 ## Resume after an interruption
 
 Use a persistent local disk with SQLite write-ahead logging support and
-enough space for both the checkpoint and the individual pose files. On Linux,
-the filesystem must also support hard links. Only one process can own an
+enough space for both the checkpoint and the individual pose files. On Windows,
+use local NTFS storage. On Linux, the filesystem must support hard links. Only one process can own an
 output directory at a time. For multiple GPUs, give each command a separate
 input shard and output directory.
 

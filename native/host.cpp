@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include <windows.h>
 #else
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
@@ -13,7 +14,6 @@
 
 #include "host.h"
 
-#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -229,19 +229,23 @@ PUBLIC int format_top(char* dst, int cap, const char* raw, int length, const cha
     }
 }
 
-// Expose only complete poses, never overwriting a file. A crash may leave a
-// hidden staging file. The journal remains authoritative for missing outputs.
+// Publish each committed pose exclusively. Use a protected Windows handle or
+// Linux staging file. The journal remains authoritative for missing outputs.
 static bool publish_pose(const PathChar* name, const std::string& out) {
 #ifdef _WIN32
-    static std::atomic<unsigned long long> serial{0};
-    const std::wstring full(name);
-    const auto tmp = full.substr(0, full.find_last_of(L"\\/") + 1)
-        + L".shoal-" + std::to_wstring(GetCurrentProcessId()) + L"-"
-        + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(serial.fetch_add(1));
-    if (write_new(tmp.c_str(), out) != 1) return false;
-    if (MoveFileW(tmp.c_str(), name)) return true;
-    DeleteFileW(tmp.c_str());
-    return false;
+    // Mark the new file for rollback before writing. With no sharing,
+    // a second process cannot read an incomplete record. Clear the flag
+    // only after a successful full write, then make the file available.
+    HANDLE h = CreateFileW(name, GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FILE_DISPOSITION_INFO rollback{TRUE}, keep{FALSE};
+    DWORD done = 0;
+    const bool ok = SetFileInformationByHandle(h, FileDispositionInfo, &rollback, sizeof(rollback))
+                 && WriteFile(h, out.data(), static_cast<DWORD>(out.size()), &done, nullptr)
+                 && done == out.size()
+                 && SetFileInformationByHandle(h, FileDispositionInfo, &keep, sizeof(keep));
+    return CloseHandle(h) && ok;
 #else
     return write_new(name, out) == 1;
 #endif
