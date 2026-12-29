@@ -1,8 +1,10 @@
 # Tune CUDA streams on one GPU
 
-[Set up CUDA for v1.1.1](../README.md#1-set-up-cuda). For a precompiled
+[Set up CUDA](../README.md#1-set-up-cuda). For a precompiled
 bundle, use `.\shoal.exe` on Windows or `./shoal` on Linux in place of
 `shoal`. From source, use `shoal` or `python -m shoal`.
+
+For a 1,024-start high-throughput screen, use the updated source checkout and set `--starts 1024 --steps 60` in both the pilot and the screen. Check that the recommendation includes `--throughput`. The v1.1.1 tuner selects standard search at this budget.
 
 Use a representative sample on an idle GPU. A stream is a queue of work
 inside one CUDA process. Batches on separate streams use the same receptor
