@@ -343,7 +343,7 @@ def test_commit_failure_reaches_cli(screen, monkeypatch, capsys):
     def fail(*args):
         raise RuntimeError("checkpoint failure")
 
-    monkeypatch.setattr(_durable.Results, "save", fail)
+    monkeypatch.setattr(_durable.Results, "save_many", fail)
     assert cli.main([*screen.args, "--batch", "2"]) == 1
     assert "checkpoint failure" in capsys.readouterr().err
     assert screen.closed == 1 and not (screen.out / "scores.csv").exists()

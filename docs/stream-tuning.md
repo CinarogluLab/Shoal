@@ -1,6 +1,6 @@
 # Tune CUDA streams on one GPU
 
-[Set up CUDA for v1.1.0](../README.md#1-set-up-cuda). For a precompiled
+[Set up CUDA for v1.1.1](../README.md#1-set-up-cuda). For a precompiled
 bundle, use `.\shoal.exe` on Windows or `./shoal` on Linux in place of
 `shoal`. From source, use `shoal` or `python -m shoal`.
 

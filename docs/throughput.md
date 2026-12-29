@@ -1,10 +1,10 @@
 # Checkpoint a CUDA screen
 
-An eligible [CUDA library screen](../README.md#quick-start-for-cuda-screening-in-v110) selects throughput automatically. Look for `Automatically selected --throughput` even with `--quiet`. The search can change poses and scores even at the same seed. Use `--standard` to preserve the [standard search](cuda-refinement.md) with or without streams. Only throughput supports `--resume`.
+An eligible [CUDA library screen](../README.md#quick-start-for-cuda-screening-in-v111) selects throughput automatically. Look for `Automatically selected --throughput` even with `--quiet`. The search can change poses and scores even at the same seed. Use `--standard` to preserve the [standard search](cuda-refinement.md) with or without streams. Only throughput supports `--resume`.
 
-## Set up Shoal v1.1.0
+## Set up Shoal v1.1.1
 
-Choose one installation from the [v1.1.0 release](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.1.0).
+Choose one installation from the [v1.1.1 release](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.1.1).
 Use Windows or Linux x86-64 with an NVIDIA driver compatible with CUDA 12.9.
 The examples use GPU 0. Check your device number before you start.
 
@@ -21,7 +21,7 @@ native helper. You can skip the source build.
 
 ### Build from source
 
-Extract the v1.1.0 source archive. In the directory containing `pyproject.toml`,
+Extract the v1.1.1 source archive. In the directory containing `pyproject.toml`,
 activate a Python 3.10+ virtual environment. Use MSVC x64 and the Windows SDK
 on Windows, or g++ 11 or newer and the [OpenCL loader](linux-streams.md#build-and-check-the-cpu-host)
 on Linux. The helper builds without `nvcc`.
@@ -73,7 +73,7 @@ successful rows by `best_score` from lowest to highest to rank the ligands.
 | --- | --- |
 | Receptor and scoring | Rigid receptor, box and default Vina weights. Omit flexible side chains, custom weights, AutoGrid maps and GNINA rescoring. |
 | Search | `--num-modes 1`, fixed refinement, three reseeding rounds, 48 finalists and 54 final steps. Keep batch sorting and kernel shape selection enabled. |
-| Device | `--backend cuda` on Windows or Linux x86-64 with the native stream helper. Use warp reduction, one worker, 1–20 streams, a batch cap of 2–64 and a nonnegative seed. |
+| Device | `--backend cuda` on Windows or Linux x86-64 with the native stream helper. Use warp reduction, one worker, 1â€“20 streams, a batch cap of 2â€“64 and a nonnegative seed. |
 | Ligands | One prepared ligand per `.pdbqt` file directly inside `--ligand-dir`. Use unique filenames and keep the receptor outside the library. |
 | Output | A new `--out-dir` for each independent run. Keep the default `scores.csv`. Omit `--out`, `--summary` and `--overwrite`. |
 
@@ -81,7 +81,7 @@ Keep the defaults for `--rounds 3 --finalists 48 --refine-steps 54`.
 Leave `--staged`, `--auto-stage` and `--share-receptor-maps` off.
 Leave `SHOAL_CUDA_POSES_PER_BLOCK` unset. Use `--ligand-dir` alone without `--ligand` or `--ligand-index`.
 
-**Automatic selection.** Use a [budget enabled for automatic selection](../README.md#quick-start-for-cuda-screening-in-v110). Omit `--streams` to let Shoal enable `--warp-reduce` and default to one worker and a batch cap of 32. It uses three streams unless starts are at least 8,192 or starts multiplied by the cap exceeds 65,536. Either condition selects one stream. This rule runs no benchmark.
+**Automatic selection.** Use a [budget enabled for automatic selection](../README.md#quick-start-for-cuda-screening-in-v111). Omit `--streams` to let Shoal enable `--warp-reduce` and default to one worker and a batch cap of 32. It uses three streams unless starts are at least 8,192 or starts multiplied by the cap exceeds 65,536. Either condition selects one stream. This rule runs no benchmark.
 
 **Choose a layout.** With an explicit positive `--streams` count, supply `--warp-reduce`. The defaults become one worker and a cap of 64. Shoal still checks automatic eligibility. Use `--streams 0` for conventional workers. Ineligible requests follow standard validation, so an incompatible stream request can fail. New throughput runs stop if the output directory already exists, even if it is empty. Choose a fresh path, or resume an existing checkpoint with the same options.
 
@@ -96,7 +96,7 @@ remarks count toward that limit.
 Supply `--ligand-dir` alone for both the pilot and the full run. Shoal
 indexes all top-level `.pdbqt` files in sorted order. Spaces, additional
 dots and non-ASCII characters are allowed, as in `series A.03.pdbqt`
-and `ligand-β.pdbqt`. Give each file a name before `.pdbqt`. Avoid names
+and `ligand-Î².pdbqt`. Give each file a name before `.pdbqt`. Avoid names
 that collide on your filesystem and reserved Windows filenames. Quote any
 command-line path containing spaces. Use the standard search for a manual
 `--ligand-index` or individual `--ligand` arguments.
@@ -117,9 +117,12 @@ use local NTFS storage. On Linux, the filesystem must support hard links. Only o
 output directory at a time. For multiple GPUs, give each command a separate
 input shard and output directory.
 
-Shoal commits each completed batch to `<out-dir>/.shoal/results.sqlite`
-before publishing its pose files. Each commit saves the scores and complete
-pose bytes. The `Committed` count can advance before the PDBQTs appear.
+Shoal saves each batch's scores and complete pose bytes in
+`<out-dir>/.shoal/results.sqlite`. When several batches are already waiting
+for disk access, up to four can share a transaction. An isolated batch
+can commit immediately. Shoal reports `Committed` and queues individual
+PDBQT files only after the transaction succeeds. If interrupted, `--resume`
+can repeat uncommitted work and restore missing files from committed batches.
 Keep the entire directory, including any SQLite journal files. Shoal writes
 `scores.csv` after the pose writers finish.
 

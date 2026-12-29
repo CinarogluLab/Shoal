@@ -104,19 +104,54 @@ def _run(session, groups, args, search, outcomes, quiet):
             outcomes.update(future.result())
 
 
+def _save_ready(queue, results):
+    """Share one durable commit across returns already waiting for disk I/O.
+
+    Never wait for a batch to fill. Each GPU return keeps its own SQLite row.
+    A sentinel follows the last return, even when the GPU iterator raises.
+    """
+    from queue import Empty
+
+    while (first := queue.get()) is not None:
+        ready = [first]
+        while len(ready) < 4:
+            try:
+                batch = queue.get_nowait()
+            except Empty:
+                break
+            if batch is None:
+                results.save_many(ready)
+                return
+            ready.append(batch)
+        results.save_many(ready)
+
+
 def _commit_groups(session, groups, args, search, results):
-    """Serialize commits in GPU return order with at most two outstanding batches."""
+    """Keep one writer and bound both queued and uncommitted GPU returns."""
+    from queue import Full, Queue
     from ._cuda_pipeline import stream_jobs
 
     runs = stream_jobs(session, groups, search, args.seed, args.batch, args.streams, throughput=True)
-    saving = deque()
+    queue = Queue(maxsize=4)
     with closing(runs), ThreadPoolExecutor(max_workers=1) as commits:
-        for group, docked in runs:
-            if len(saving) == 2:
-                saving.popleft().result()
-            saving.append(commits.submit(results.save, group, docked))
-        while saving:
-            saving.popleft().result()
+        writer = commits.submit(_save_ready, queue, results)
+
+        def enqueue(batch):
+            """Surface a failed write even when the producer is blocked on a full queue."""
+            while not writer.done():
+                try:
+                    queue.put(batch, timeout=0.05)
+                    return
+                except Full:
+                    continue
+            writer.result()
+
+        try:
+            for batch in runs:
+                enqueue(batch)
+        finally:
+            enqueue(None)
+            writer.result()
 
 
 def _trial_jobs(args, planned):
