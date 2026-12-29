@@ -122,7 +122,23 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
     __syncthreads();
     float3 fixed_point = lane < atoms ? base[lane].xyz() : float3(0.f);
 #endif
+#ifdef SHOAL_THROUGHPUT
+    // The atom and target pose assigned to this lane are fixed throughout the pass.
+    float3 prior = float3(0.f);
+#endif
     for (int step = 0; step <= iterations; ++step) {
+#ifdef SHOAL_THROUGHPUT
+#ifdef SHOAL_GRID_PASS
+        const bool refresh = step % 4 == 0 || step == iterations;
+#else
+        // A short population can route its whole batch through this entry.
+        // Match the fixed grid schedule for every complete eight-pose group
+        // belonging to a fully aligned ligand, regardless of its neighbors.
+        const bool refresh = exact
+            ? (step % 6 == 0 || step >= iterations - 4)
+            : (job[2] % 8 != 0 || step % 4 == 0 || step == iterations);
+#endif
+#endif
         __syncwarp();
         for (int j = lane; j < torsions; j += WIDTH) {
             float cosine;
@@ -158,26 +174,43 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
             float intra = 0.f;
             if (type >= 0) {
                 float4 point = pose_coords[target_pose][atom];
+#ifndef SHOAL_THROUGHPUT
                 if (exact)
                     grad = receptor_gradient(point.xyz(), type, receptor, tile_offsets, tile_atoms,
                                              origin, inverse_spacing, dims, tiles);
                 else
                     grad = map_gradient(point.xyz(), type, maps, dims, origin, inverse_spacing);
-
-                for (uint todo = peer_mask; todo; todo &= todo - 1) {
-                    int peer = __ffs(todo) - 1;
-                    float4 other = pose_coords[target_pose][peer];
-                    float3 delta = point.xyz() - other.xyz();
-                    float r2 = dot(delta, delta);
-                    if (r2 < INTRA_CUTOFF2) {
-                        float r = sqrt(fmax(r2, 1e-12f));
-                        uint bit = 1u << peer;
-                        float2 value = pair_meta(r, point.w, other.w, hydrophobic_mask & bit,
-                                                 hbond_mask & bit);
-                        intra += value.x;
-                        grad.add_xyz(delta * (value.y / r));
+#else
+                grad = map_gradient(point.xyz(), type, maps, dims, origin, inverse_spacing);
+#ifndef SHOAL_GRID_PASS
+                if (exact && refresh)
+                    grad = receptor_gradient(point.xyz(), type, receptor, tile_offsets, tile_atoms,
+                                             origin, inverse_spacing, dims, tiles);
+#endif
+                if (refresh) {
+                    float3 original = grad.xyz();
+#endif
+                    for (uint todo = peer_mask; todo; todo &= todo - 1) {
+                        int peer = __ffs(todo) - 1;
+                        float4 other = pose_coords[target_pose][peer];
+                        float3 delta = point.xyz() - other.xyz();
+                        float r2 = dot(delta, delta);
+                        if (r2 < INTRA_CUTOFF2) {
+                            float r = sqrt(fmax(r2, 1e-12f));
+                            uint bit = 1u << peer;
+                            float2 value = pair_meta(r, point.w, other.w, hydrophobic_mask & bit,
+                                                     hbond_mask & bit);
+                            intra += value.x;
+                            grad.add_xyz(delta * (value.y / r));
+                        }
                     }
+#ifdef SHOAL_THROUGHPUT
+                    // Reuse only the intramolecular gradient between evaluations.
+                    prior = grad.xyz() - original;
+                } else {
+                    grad.add_xyz(prior);
                 }
+#endif
             }
             pose_grads[target_pose][atom] = grad;
             intra_energies[target_pose][atom] = 0.5f * intra;
@@ -188,9 +221,19 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
             }
             energy = float2(gradients[lane].w, intra_energies[warp][lane]);
         }
+#ifdef SHOAL_THROUGHPUT
+        // Only a complete energy can replace the saved best state.
+        int improved = 0;
+        if (refresh) {
+            float2 value = float2(warp_sum(energy.x), warp_sum(energy.y));
+            improved = value.x + value.y < best_value.x + best_value.y;
+            if (improved) best_value = value;
+        }
+#else
         float2 value = float2(warp_sum(energy.x), warp_sum(energy.y));
         int improved = value.x + value.y < best_value.x + best_value.y;
         if (improved) best_value = value;
+#endif
         __syncwarp();
         if (improved) {
             for (int j = lane; j < stride; j += WIDTH) best[j] = p[j];

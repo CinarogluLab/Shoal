@@ -20,7 +20,9 @@
 
 ## How a docking run is scheduled
 
-With `--streams 1` through `--streams 8`, one CUDA process holds the receptor maps. Each stream owns its pose buffers and handles separate batches. CPU threads overlap input and output with GPU work. The optional [tuner](stream-tuning.md) compares stream layouts against conventional output before recommending a setting.
+With `--streams 1` through `--streams 20`, one CUDA process holds the receptor maps. Each stream owns its pose buffers and handles separate batches. CPU threads overlap input and output with GPU work. For standard searches, the optional [tuner](stream-tuning.md) compares stream layouts against conventional output before recommending a setting.
+
+The [throughput search](cuda-refinement.md#what-throughput-changes) explicitly changes reseeding and refinement. Keep the standard path unchanged when modifying it. The [throughput pilot](stream-tuning.md#tune-the-throughput-search) compares scores and pose bytes by ligand across streamed layouts of the same search. Test [checkpoint recovery](throughput.md#resume-after-an-interruption) separately from search accuracy.
 
 The conventional path works as follows.
 

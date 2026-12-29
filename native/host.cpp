@@ -4,7 +4,6 @@
 #define NOMINMAX
 #include <windows.h>
 #else
-#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
@@ -14,6 +13,7 @@
 
 #include "host.h"
 
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -164,44 +164,100 @@ static int write_new(const char* name, const std::string& out) {
 }
 #endif
 
+// Use one serializer for ordinary output and recoverable checkpoints.
+static bool build_model(std::string& out, const char* raw, int length, const char* header,
+                        const float* coords, int atoms) {
+    if (!raw || !header || !coords || atoms < 1 || atoms > max_atoms
+        || length < 1 || length >= max_bytes) return false;
+#ifdef _WIN32
+    const auto header_size = strnlen_s(header, 2048);
+#else
+    const auto header_size = strnlen(header, 2048);
+#endif
+    if (header_size == 2048) return false;
+    out.reserve(length + header_size + 256);
+    out.append(header, header_size);
+    int a = 0;
+    std::string_view input(raw, static_cast<size_t>(length));
+    while (!input.empty()) {
+        const auto s = next_line(input);
+        if (atom_line(s)) {
+            if (s.size() < 54 || a >= atoms) return false;
+            out.append(s.data(), 30);
+            for (int d = 0; d < 3; ++d) {
+                if (!fixed8(out, coords[3*a + d])) return false;
+            }
+            out.append(s.data() + 54, s.size() - 54);
+            ++a;
+        } else {
+            out.append(s.data(), s.size());
+        }
+        out.append(newline);
+    }
+    if (a != atoms) return false;
+    out.append("ENDMDL").append(newline);
+    return true;
+}
+
 // Status 0 requests Python fallback before a file has been opened. A negative
 // status is a file error and must not cause a second write attempt.
 PUBLIC int emit_top(const PathChar* name, const char* raw, int length, const char* header,
                     const float* coords, int atoms) noexcept {
-    if (!name || !raw || !header || !coords || atoms < 1 || atoms > max_atoms
-        || length < 1 || length >= max_bytes) return 0;
+    if (!name) return 0;
     try {
-#ifdef _WIN32
-        const auto header_size = strnlen_s(header, 2048);
-#else
-        const auto header_size = strnlen(header, 2048);
-#endif
-        if (header_size == 2048) return 0;
         std::string out;
-        out.reserve(length + header_size + 256);
-        out.append(header, header_size);
-        int a = 0;
-        std::string_view input(raw, static_cast<size_t>(length));
-        while (!input.empty()) {
-            const auto s = next_line(input);
-            if (atom_line(s)) {
-                if (s.size() < 54 || a >= atoms) return 0;
-                out.append(s.data(), 30);
-                for (int d = 0; d < 3; ++d) {
-                    if (!fixed8(out, coords[3*a + d])) return 0;
-                }
-                out.append(s.data() + 54, s.size() - 54);
-                ++a;
-            } else {
-                out.append(s.data(), s.size());
-            }
-            out.append(newline);
-        }
-        if (a != atoms) return 0;
-        out.append("ENDMDL").append(newline);
+        if (!build_model(out, raw, length, header, coords, atoms)) return 0;
         return write_new(name, out);
     } catch (...) {
         // Do not propagate allocation failures across the C ABI.
         return 0;
     }
+}
+
+// Return the uncompressed pose byte count for the journal, or zero on failure.
+PUBLIC int format_top(char* dst, int cap, const char* raw, int length, const char* header,
+                      const float* coords, int atoms) noexcept {
+    if (!dst || cap <= 0) return 0;
+    try {
+        std::string out;
+        if (!build_model(out, raw, length, header, coords, atoms)
+            || out.size() > static_cast<size_t>(cap)) return 0;
+        out.copy(dst, out.size());
+        return static_cast<int>(out.size());
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Expose only complete poses, never overwriting a file. A crash may leave a
+// hidden staging file. The journal remains authoritative for missing outputs.
+static bool publish_pose(const PathChar* name, const std::string& out) {
+#ifdef _WIN32
+    static std::atomic<unsigned long long> serial{0};
+    const std::wstring full(name);
+    const auto tmp = full.substr(0, full.find_last_of(L"\\/") + 1)
+        + L".shoal-" + std::to_wstring(GetCurrentProcessId()) + L"-"
+        + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(serial.fetch_add(1));
+    if (write_new(tmp.c_str(), out) != 1) return false;
+    if (MoveFileW(tmp.c_str(), name)) return true;
+    DeleteFileW(tmp.c_str());
+    return false;
+#else
+    return write_new(name, out) == 1;
+#endif
+}
+
+// Publish a journaled writer block outside the GIL. Report the successful prefix.
+PUBLIC int publish_many(int count, const PathChar** paths, const char** data,
+                        const int* sizes) noexcept {
+    if (!paths || !data || !sizes || count < 1 || count > 64) return 0;
+    for (int i = 0; i < count; ++i) {
+        try {
+            if (!paths[i] || !data[i] || sizes[i] <= 0 || sizes[i] > 140000
+                || !publish_pose(paths[i], std::string(data[i], sizes[i]))) return i;
+        } catch (...) {
+            return i;
+        }
+    }
+    return count;
 }

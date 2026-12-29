@@ -128,6 +128,8 @@ def _parser(*, tuning=False):
         inputs.add_argument("--summary", type=Path, help="score CSV path (library default: <out-dir>/scores.csv)")
         inputs.add_argument("--quiet", action="store_true", help="suppress per-ligand progress messages")
         inputs.add_argument("--overwrite", action="store_true", help="replace existing pose and score files")
+        inputs.add_argument("--resume", action="store_true",
+                            help="continue a matching --throughput checkpoint in --out-dir")
 
     scoring = parser.add_argument_group("Scoring")
     scoring.add_argument("--scoring", choices=SCORING_FUNCTIONS, default="vina",
@@ -141,6 +143,12 @@ def _parser(*, tuning=False):
     scoring.add_argument("--gnina-receptor", type=Path, help="receptor structure for GNINA when using --maps")
 
     search = parser.add_argument_group("Search and refinement")
+    search.add_argument("--throughput", action="store_true",
+                        help="opt into a different, faster search for fixed 512/60 rigid Vina "
+                             "(--backend cuda --warp-reduce --num-modes 1 --ligand-dir). "
+                             + ("Tune only positive CUDA stream counts." if tuning else
+                                "Requires positive --streams and a fresh --out-dir. Writes "
+                                "checkpointed individual poses and scores.csv."))
     defaults = Search()
     search.add_argument("--starts", type=int, default=defaults.starts,
                         help="initial poses per ligand (default: %(default)s)")
@@ -569,6 +577,8 @@ def _worker_shared_maps(args, center, size):
 
 def _dispatch(args, center, size, shards, search, candidate_modes, gnina, summary):
     """Run the workers and publish one library CSV without sharing open files."""
+    if getattr(args, "throughput", False) and not getattr(args, "streams", 0):
+        raise ValueError("--throughput cannot run a conventional worker trial")
     if getattr(args, "streams", 0):
         from ._stream_cli import screen
 
@@ -594,6 +604,11 @@ def _stream_requirements(args):
     """Limit the opt-in batch pipeline to supported rigid screening configurations."""
     from ._cuda_pipeline import _STREAM_BUDGETS
 
+    if getattr(args, "throughput", False):
+        if not 1 <= getattr(args, "streams", 0) <= _MAX_STREAMS:
+            raise ValueError(f"--throughput requires --streams 1 through {_MAX_STREAMS}")
+        if (args.starts, args.steps) != (512, 60):
+            raise ValueError("--throughput requires --starts 512 --steps 60")
     if args.backend != "cuda" or args.workers != 1 or not args.warp_reduce:
         raise ValueError("--streams requires --backend cuda --workers 1 --warp-reduce")
     if (args.scoring != "vina" or args.vina_weights or args.flex or args.maps or args.gnina_rescore
@@ -602,6 +617,9 @@ def _stream_requirements(args):
     if (args.staged or args.auto_stage or args.no_sort_batches or args.no_shapes
             or (args.starts, args.steps) not in _STREAM_BUDGETS
             or (args.rounds, args.finalists, args.refine_steps) != (3, 48, 54)):
+        if getattr(args, "throughput", False):
+            raise ValueError("--throughput requires fixed refinement with --rounds 3 --finalists 48 "
+                             "--refine-steps 54, default shapes and batch sorting")
         budgets = ", ".join(f"{starts}/{steps}" for starts, steps in _STREAM_BUDGETS)
         raise ValueError(f"--streams requires fixed refinement at one of {budgets} (starts/steps) "
                          "with default rounds, finalists, final steps, shapes and sorting")
@@ -612,13 +630,45 @@ def _stream_requirements(args):
     check_host()
 
 
+def _throughput_options(args, tuning):
+    """Reject conflicting modes before device discovery, rescoring or output planning."""
+    if not args.throughput:
+        if getattr(args, "resume", False):
+            raise ValueError("--resume requires --throughput")
+        return
+    if "SHOAL_CUDA_POSES_PER_BLOCK" in os.environ:
+        raise ValueError("Unset SHOAL_CUDA_POSES_PER_BLOCK before using --throughput")
+    if getattr(args, "list_devices", False):
+        raise ValueError("--list-devices cannot run a --throughput screen")
+    if args.ligand_dir is None or args.ligand_index is not None or args.ligand:
+        raise ValueError("--throughput requires --ligand-dir alone, without --ligand or --ligand-index")
+    if args.gnina_rescore is not None or args.gnina_model is not None or args.gnina_receptor is not None:
+        raise ValueError("--throughput requires default Vina without GNINA rescoring")
+    if tuning:
+        # The tuner validates its own grid and supplies each positive stream count.
+        return
+    if not args.streams:
+        raise ValueError("--throughput requires an explicit positive --streams count")
+    if args.out_dir is None or args.out is not None or args.summary is not None or args.overwrite:
+        raise ValueError("--throughput requires --out-dir and the default scores.csv "
+                         "without --out, --summary or --overwrite")
+
+
 def main(argv=None):
     """Run the CLI and return a process exit status."""
     argv = list(sys.argv[1:] if argv is None else argv)
     tuning = argv[:1] == ["autotune"]
     parser = _parser(tuning=tuning)
+    if "--throughput" in argv or "--resume" in argv:
+        # Never mistake an abbreviated scheduling option for an omitted default.
+        parser.allow_abbrev = False
     args = parser.parse_args(argv[1:] if tuning else argv)
     try:
+        if args.throughput and "--throughput" not in argv:
+            raise ValueError("Specify --throughput in full to opt into the faster search")
+        if getattr(args, "resume", False) and "--resume" not in argv:
+            raise ValueError("Specify --resume in full to continue a checkpoint")
+        _throughput_options(args, tuning)
         if not tuning and args.list_devices:
             available = devices() if args.backend == "opencl" else devices(args.backend)
             if not available:

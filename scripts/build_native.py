@@ -97,7 +97,8 @@ def main():
         shutil.copyfile(ROOT / name, bundle / name)
     # Keep the setup and tuning guides linked from the README available offline.
     (bundle / "docs").mkdir(exist_ok=True)
-    for guide in ("stream-tuning.md", "linux-streams.md", "development.md"):
+    for guide in ("stream-tuning.md", "linux-streams.md", "development.md",
+                  "throughput.md", "cuda-refinement.md"):
         shutil.copyfile(ROOT / "docs" / guide, bundle / "docs" / guide)
     shutil.copytree(ROOT / "examples", bundle / "examples",
                     ignore=shutil.ignore_patterns("__pycache__", "*_docked.pdbqt", "*_out.pdbqt"))
@@ -106,12 +107,19 @@ def main():
                         bundle / "LICENSE-Apple-OpenCL-bridge.txt")
     # Check the actual frozen CLI against this checkout, even on GPU-free runners.
     sys.path.insert(0, str(ROOT))
+    from shoal import __version__
     from shoal.engine import SCORING_FUNCTIONS
     help_text = subprocess.check_output([str(bundle / executable), "--help"], text=True)
     if "{" + ",".join(SCORING_FUNCTIONS) + "}" not in "".join(help_text.split()):
         raise RuntimeError("The frozen CLI is missing scoring choices")
-    subprocess.run([str(bundle / executable), "autotune", "--help"], check=True, stdout=subprocess.DEVNULL)
-    subprocess.run([str(bundle / executable), "--version"], check=True)
+    tuner = subprocess.check_output([str(bundle / executable), "autotune", "--help"], text=True)
+    version = subprocess.check_output([str(bundle / executable), "--version"], text=True).strip()
+    if __version__ not in version.split():
+        raise RuntimeError(f"Expected Shoal {__version__}, found {version}")
+    if ("--resume" not in help_text or "--throughput" not in help_text
+            or "--throughput" not in tuner or "--stream-counts" not in tuner):
+        raise RuntimeError("The frozen CLI is missing throughput or stream tuning options")
+    print(version)
     print(bundle / executable)
     if args.archive:
         path = target.parent / f"shoal-{system}-{architecture}"

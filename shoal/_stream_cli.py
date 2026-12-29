@@ -104,8 +104,77 @@ def _run(session, groups, args, search, outcomes, quiet):
             outcomes.update(future.result())
 
 
+def _commit_groups(session, groups, args, search, results):
+    """Serialize commits in GPU return order with at most two outstanding batches."""
+    from ._cuda_pipeline import stream_jobs
+
+    runs = stream_jobs(session, groups, search, args.seed, args.batch, args.streams, throughput=True)
+    saving = deque()
+    with closing(runs), ThreadPoolExecutor(max_workers=1) as commits:
+        for group, docked in runs:
+            if len(saving) == 2:
+                saving.popleft().result()
+            saving.append(commits.submit(results.save, group, docked))
+        while saving:
+            saving.popleft().result()
+
+
+def _trial_jobs(args, planned):
+    """Use the tuner's fixed sample and fresh disposable directory, never the whole library."""
+    jobs, summary = planned
+    out = args.out_dir
+    if (not getattr(args, "tune_streams", False) or args.resume or not jobs
+            or summary != out / "scores.csv" or not out.is_dir() or any(out.iterdir())):
+        raise ValueError("A throughput trial needs a fresh tuning directory and default scores.csv")
+    if (len({path for _, path in jobs}) != len(jobs)
+            or any(path != out / f"{source.stem}_out.pdbqt" for source, path in jobs)):
+        raise ValueError("Expected distinct throughput pose paths in the tuning directory")
+    return [(os.fspath(source), os.fspath(path)) for source, path in jobs]
+
+
+def _checkpointed(args, center, size, search, planned):
+    """Recover the full ordered index before submitting only uncommitted ligands."""
+    from ._durable import Results
+
+    with ThreadPoolExecutor(max_workers=2) as reader:
+        first = None
+
+        def prefetch(sources):
+            """Overlap the fresh run's first window with checkpoint and CUDA setup."""
+            nonlocal first
+            first = reader.submit(_prefetch.consume, sources, host_window)
+
+        if planned is None:
+            jobs, _ = _plan(args, prefetch)
+        else:
+            jobs = _trial_jobs(args, planned)
+        with Results(args, jobs, search, "parts", 10, 16) as results:
+            pending = jobs
+            if args.resume:
+                pending = [job for job in jobs if job[0] not in results.records]
+            if pending:
+                if first is None:
+                    first = reader.submit(host_window, pending[:512])
+                if not getattr(args, "quiet", False):
+                    cli._log(f"Docking {len(pending)} of {len(jobs)} ligand(s) with --throughput, "
+                             f"{args.streams} CUDA stream(s), batch {args.batch}, 512 starts, 60 steps")
+                packed = "SHOAL_CUDA_POSES_PER_BLOCK" not in os.environ
+                session = cli._open_session(args, center, size, stream_contacts=packed)
+                session.prepare_maps()
+                errors = {}
+                groups = _groups(session, pending, reader, first, errors, args.batch)
+                _commit_groups(session, groups, args, search, results)
+                if errors:
+                    raise RuntimeError(f"Could not prepare {len(errors)} ligand(s). "
+                                       "Committed poses remain available for --resume")
+            results.finish()
+    return 0
+
+
 def screen(args, center, size, search, *, planned=None):
     """Overlap startup, file checks and parsing; publish one input-ordered score report."""
+    if getattr(args, "throughput", False):
+        return _checkpointed(args, center, size, search, planned)
     quiet = getattr(args, "quiet", False)
     outcomes = {}
     with ThreadPoolExecutor(max_workers=2) as reader:
@@ -162,7 +231,10 @@ def _plan(args, prefetch):
     out = args.out_dir
 
     def fallback():
-        """Use all usual alias, file and overwrite checks."""
+        """Use the full planner only for screens that do not require checkpointing."""
+        if getattr(args, "throughput", False):
+            raise ValueError("--throughput needs one flat, nonempty --ligand-dir with unambiguous "
+                             "PDBQT names and a separate --out-dir")
         return cli._plan_outputs(args, None, prefetch)
 
     if (
@@ -178,6 +250,8 @@ def _plan(args, prefetch):
         return fallback()
     for path in (args.receptor, args.config):
         if path is not None and not path.is_file():
+            if getattr(args, "throughput", False):
+                raise ValueError(f"Missing --throughput input file: {path}")
             return fallback()
     if directory.resolve() == out.resolve() or not directory.is_dir():
         return fallback()
@@ -189,18 +263,33 @@ def _plan(args, prefetch):
         ]
     if not names:
         return fallback()
-    safe = re.compile(r"[A-Za-z0-9_-]+[.][pP][dD][bB][qQ][tT]").fullmatch
-    if not all(map(safe, names)) or len(set(map(os.path.normcase, names))) != len(names):
+    if getattr(args, "throughput", False):
+        # The checkpoint derives every output from a directory entry in a private
+        # tree. Preserve spaces, non-ASCII names and dots from the prepared index.
+        if any(len(name) == 6 for name in names):
+            raise ValueError("--throughput requires a ligand name before .pdbqt")
+    else:
+        safe = re.compile(r"[A-Za-z0-9_-]+[.][pP][dD][bB][qQ][tT]").fullmatch
+        if not all(map(safe, names)):
+            return fallback()
+    if len(set(map(os.path.normcase, names))) != len(names):
         return fallback()
     if os.name == "nt" and any(Path(n).is_reserved() for n in names):
         return fallback()
     names = _ordered_names(directory, names)
     prefix = os.path.join(str(directory), "")
     target = os.path.join(str(out), "")
-    try:
-        out.mkdir(parents=True, exist_ok=False)
-    except FileExistsError:
-        return fallback()
-    prefetch([prefix + n for n in names[:512]])
+    if getattr(args, "resume", False):
+        if not (out / ".shoal" / "results.sqlite").is_file():
+            raise ValueError("--resume requires an existing checkpoint in --out-dir")
+        # The first pending window is unknown until Results has verified the journal.
+    else:
+        try:
+            out.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            if getattr(args, "throughput", False):
+                raise ValueError("Use a fresh --out-dir for --throughput or --resume an existing run") from None
+            return fallback()
+        prefetch([prefix + n for n in names[:512]])
     jobs = [(prefix + n, target + n[:-6] + "_out.pdbqt") for n in names]
     return jobs, out / "scores.csv"
