@@ -1,4 +1,4 @@
-"""CPU-only checks for the opt-in CUDA stream search. No CUDA bindings are needed."""
+"""CPU-only checks for the high-throughput CUDA stream search. No CUDA bindings are needed."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +9,13 @@ import pytest
 
 from shoal import _cuda_pipeline as pipeline
 from shoal.engine import Search, _mutate, _random_states
+
+
+def test_supported_automatic_search_budgets():
+    """Keep the documented automatic budgets in sync with the release validation."""
+    assert set(pipeline._AUTO_THROUGHPUT_BUDGETS) == {
+        (256, 60), (512, 60), (2048, 60), (2048, 120), (8192, 120)
+    }
 
 
 def _session():
@@ -28,10 +35,10 @@ def test_throughput_budget(monkeypatch, starts, steps):
     session = _session()
     search = Search(starts=starts, steps=steps)
     pipeline._validate(session, search, 42, 64, 1)
-    if (starts, steps) == (512, 60):
+    if (starts, steps) in pipeline._THROUGHPUT_BUDGETS:
         pipeline._validate(session, search, 42, 64, 20, throughput=True)
     else:
-        with pytest.raises(ValueError, match="512.*60"):
+        with pytest.raises(ValueError, match="search budget"):
             next(pipeline.stream_jobs(session, [], search, 42, 64, 1, throughput=True))
         session.prepare_maps.assert_not_called()
 
@@ -39,7 +46,7 @@ def test_throughput_budget(monkeypatch, starts, steps):
 @pytest.mark.parametrize("options", [{"rounds": 2}, {"finalists": 32}, {"refine_steps": 60},
                                      {"staged": True}, {"staged": "auto"}])
 def test_throughput_refinement(monkeypatch, options):
-    """The opt-in search still requires the original fixed refinement settings."""
+    """The throughput search still requires the original fixed refinement settings."""
     monkeypatch.setattr(pipeline, "supported_platform", lambda: True)
     search = Search(starts=512, steps=60, **options)
     with pytest.raises(ValueError, match="search budget"):
@@ -90,7 +97,8 @@ def test_private_program_options(monkeypatch):
         assert call.args[1].startswith("#define SHOAL_PACKED_CONTACTS\n")
     flags = [call.kwargs["options"] for call in program.return_value.build.call_args_list]
     strict = ["-DSHOAL_WARP_REDUCE", "-DSHOAL_CUDA_PIPELINE"]
-    assert flags == [strict, [*strict, "-DSHOAL_THROUGHPUT"], strict]
+    grid = "-DSHOAL_GRID_STEPS=60"
+    assert flags == [[*strict, grid], [*strict, "-DSHOAL_THROUGHPUT", grid], [*strict, grid]]
     assert session._build_options == ["-DSHOAL_WARP_REDUCE"]
 
 
@@ -117,3 +125,39 @@ def test_child_launch_sizes(throughput, mutations):
     assert second.shape == (mutations + 32, 16)
     np.testing.assert_array_equal(plan, [[100, 0, 48, 7], [200, 7 * sizes[0], 1, 15]])
     assert args[-2:] == (mutations, 32)
+
+
+@pytest.mark.parametrize("starts,steps", pipeline._THROUGHPUT_BUDGETS)
+def test_scaled_population(monkeypatch, starts, steps):
+    """A larger grid search must use the requested step count and scale later populations."""
+    monkeypatch.setattr(pipeline, "supported_platform", lambda: True)
+    session = _session()
+    search = Search(starts=starts, steps=steps)
+    pipeline._validate(session, search, 42, 32, 1, throughput=True)
+    assert pipeline._offspring_counts(starts, True) == (starts // 4, starts // 16)
+    assert pipeline._offspring_counts(starts, False) == (starts // 2, starts // 16)
+    assert 48 + sum(pipeline._offspring_counts(starts, True)) <= starts
+    if (starts, steps) not in pipeline._STREAM_BUDGETS:
+        with pytest.raises(ValueError, match="search budget"):
+            pipeline._validate(session, search, 42, 32, 1)
+
+
+def test_chunked_grid_alignment():
+    """Each split needs full eight-pose blocks or the branch-safe generic kernel."""
+    for shape in ((32, 8), (48, 12)):
+        assert pipeline._full_grid(shape, [8192, 8192], 512, False, chunked=True)
+        assert not pipeline._full_grid(shape, [8192, 8192], 513, False, chunked=True)
+        assert not pipeline._full_grid(shape, [2621, 2608], 512, False, chunked=True)
+        assert not pipeline._full_grid(shape, [8192, 8192], 512, True, chunked=True)
+
+@pytest.mark.parametrize("starts,steps", pipeline._THROUGHPUT_BUDGETS)
+def test_grid_steps_are_compiled_per_search(monkeypatch, starts, steps):
+    """Generic and packed refinement must both use the requested grid step count."""
+    monkeypatch.setattr(pipeline, "supported_platform", lambda: True)
+    monkeypatch.setattr(pipeline, "_memory_budget", lambda *args: 0)
+    monkeypatch.setattr(pipeline, "_Stream", lambda *args: object())
+    session = _session()
+    search = Search(starts=starts, steps=steps)
+    assert not list(pipeline.stream_jobs(session, [], search, 42, 32, 1, throughput=True))
+    flags = session._api.Program.return_value.build.call_args.kwargs["options"]
+    assert [f for f in flags if f.startswith("-DSHOAL_GRID_STEPS=")] == [f"-DSHOAL_GRID_STEPS={steps}"]

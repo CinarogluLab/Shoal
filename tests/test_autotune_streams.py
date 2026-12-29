@@ -79,6 +79,7 @@ def pilot(tmp_path, monkeypatch):
             summary.write_bytes(summary.read_bytes().replace(b"ok", b"worker_error"))
         return 0
 
+    monkeypatch.setattr("shoal._cuda_pipeline.supported_platform", lambda: True)
     monkeypatch.setitem(sys.modules, "shoal._stream_cli", SimpleNamespace(check_host=check_host))
     monkeypatch.setattr(autotune, "_device", device)
     monkeypatch.setattr(autotune, "_dispatch", dispatch)
@@ -109,7 +110,8 @@ def test_stream_sweep_keeps_controls_and_verifies_repeats(pilot, capsys, winner)
             for row in report["trials"]} == pilot.calls
     flags = (f"--workers {workers} --batch {batch} --streams {streams} --backend cuda --warp-reduce "
              "--starts 512 --steps 60 --num-modes 1")
-    assert f"Recommended: {flags}" in capsys.readouterr().out
+    assert f"Recommended: {flags} --standard" in capsys.readouterr().out
+    assert report["search"]["throughput"] is False
 
 
 @pytest.mark.parametrize(("change", "message"), [
@@ -137,13 +139,13 @@ def test_stream_preflight_error_precedes_dispatch(pilot, extra, message, capsys)
     assert not pilot.samples and not pilot.report.exists()
 
 
-def test_default_cuda_pilot_uses_one_process(pilot):
-    """Auto-detect the stream path without requiring any scheduling flags."""
+def test_standard_cuda_pilot_uses_one_process(pilot):
+    """Keep automatic stream tuning and the conventional control with --standard."""
     args = pilot.args.copy()
     args.remove("--tune-streams")
     del args[args.index("--worker-counts"):args.index("--sample-size")]
     pilot.fastest = (1, 16, 4)
-    assert cli.main(args) == 0
+    assert cli.main([*args, "--standard"]) == 0
     assert set(pilot.calls) == {CONTROL} | {
         (1, cap, n) for cap in (16, 32, 64) for n in range(1, 21) if cap * n <= 65
     }
@@ -163,6 +165,31 @@ def test_full_grid_and_custom_streams():
     assert autotune._candidates(args, 640) == [(1, 32, 6), (1, 32, 20)]
     with pytest.raises(ValueError, match="fill every stream"):
         autotune._candidates(args, 128)
+
+
+@pytest.mark.parametrize("reason", ["disabled", "missing", "workers"])
+def test_standard_worker_recommendation_pins_search(pilot, monkeypatch, capsys, reason):
+    args = [flag for flag in pilot.args if flag not in ("--tune-streams", "--warp-reduce")]
+    del args[args.index("--worker-counts"):args.index("--batch-sizes")]
+    if reason == "disabled":
+        args.append("--no-tune-streams")
+    elif reason == "workers":
+        args.extend(["--worker-counts", "1"])
+    else:
+        def missing():
+            raise ValueError("Missing native library")
+
+        monkeypatch.setattr(sys.modules["shoal._stream_cli"], "check_host", missing)
+
+    def trial(options, *a, **kwargs):
+        assert not options.throughput and not options.warp_reduce and not options.tune_streams
+        return 1
+
+    monkeypatch.setattr(autotune, "_device", lambda *a: SimpleNamespace(name="test", driver_version="1"))
+    monkeypatch.setattr(autotune, "_trial", trial)
+    assert cli.main(args) == 0
+    assert "Recommended: --workers 1 --batch 8 --standard" in capsys.readouterr().out
+    assert json.loads(pilot.report.read_bytes())["search"]["throughput"] is False
 
 
 def test_optional_host_and_explicit_selection(pilot, monkeypatch, capsys):

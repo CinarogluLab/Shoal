@@ -1,14 +1,10 @@
 # Checkpoint a CUDA screen
 
-Choose `--throughput` when you want to save completed batches of a rigid Vina
-screen and resume after an interruption. **This option changes the search.**
-A standard run with the same seed, 512 starts and 60 steps can find different
-poses and scores. To keep the [standard CUDA search](cuda-refinement.md),
-omit `--throughput` and `--resume`. You can still use streams.
+An eligible [CUDA library screen](../README.md#quick-start-for-cuda-screening-in-v110) selects throughput automatically. Look for `Automatically selected --throughput` even with `--quiet`. The search can change poses and scores even at the same seed. Use `--standard` to preserve the [standard search](cuda-refinement.md) with or without streams. Only throughput supports `--resume`.
 
-## Set up Shoal v1.0.1
+## Set up Shoal v1.1.0
 
-Choose one installation from the [v1.0.1 release](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.0.1).
+Choose one installation from the [v1.1.0 release](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.1.0).
 Use Windows or Linux x86-64 with an NVIDIA driver compatible with CUDA 12.9.
 The examples use GPU 0. Check your device number before you start.
 
@@ -25,7 +21,7 @@ native helper. You can skip the source build.
 
 ### Build from source
 
-Extract the v1.0.1 source archive. In the directory containing `pyproject.toml`,
+Extract the v1.1.0 source archive. In the directory containing `pyproject.toml`,
 activate a Python 3.10+ virtual environment. Use MSVC x64 and the Windows SDK
 on Windows, or g++ 11 or newer and the [OpenCL loader](linux-streams.md#build-and-check-the-cpu-host)
 on Linux. The helper builds without `nvcc`.
@@ -76,14 +72,20 @@ successful rows by `best_score` from lowest to highest to rank the ligands.
 | Setting | Required for throughput mode |
 | --- | --- |
 | Receptor and scoring | Rigid receptor, box and default Vina weights. Omit flexible side chains, custom weights, AutoGrid maps and GNINA rescoring. |
-| Search | `--starts 512 --steps 60 --num-modes 1`, fixed refinement, three reseeding rounds, 48 finalists and 54 final steps. Keep batch sorting and kernel shape selection enabled. |
-| Device | Use `--backend cuda --warp-reduce` and an explicit `--streams` count from 1 to 20 for docking. Streaming defaults to `--workers 1 --batch 64`. Keep one worker, a batch cap of 2–64 and a nonnegative seed. |
+| Search | `--num-modes 1`, fixed refinement, three reseeding rounds, 48 finalists and 54 final steps. Keep batch sorting and kernel shape selection enabled. |
+| Device | `--backend cuda` on Windows or Linux x86-64 with the native stream helper. Use warp reduction, one worker, 1–20 streams, a batch cap of 2–64 and a nonnegative seed. |
 | Ligands | One prepared ligand per `.pdbqt` file directly inside `--ligand-dir`. Use unique filenames and keep the receptor outside the library. |
 | Output | A new `--out-dir` for each independent run. Keep the default `scores.csv`. Omit `--out`, `--summary` and `--overwrite`. |
 
 Keep the defaults for `--rounds 3 --finalists 48 --refine-steps 54`.
 Leave `--staged`, `--auto-stage` and `--share-receptor-maps` off.
-Use the standard search for [other budgets](../README.md#2-choose-the-search-budget).
+Leave `SHOAL_CUDA_POSES_PER_BLOCK` unset. Use `--ligand-dir` alone without `--ligand` or `--ligand-index`.
+
+**Automatic selection.** Use a [budget enabled for automatic selection](../README.md#quick-start-for-cuda-screening-in-v110). Omit `--streams` to let Shoal enable `--warp-reduce` and default to one worker and a batch cap of 32. It uses three streams unless starts are at least 8,192 or starts multiplied by the cap exceeds 65,536. Either condition selects one stream. This rule runs no benchmark.
+
+**Choose a layout.** With an explicit positive `--streams` count, supply `--warp-reduce`. The defaults become one worker and a cap of 64. Shoal still checks automatic eligibility. Use `--streams 0` for conventional workers. Ineligible requests follow standard validation, so an incompatible stream request can fail. New throughput runs stop if the output directory already exists, even if it is empty. Choose a fresh path, or resume an existing checkpoint with the same options.
+
+**Require throughput.** The demo uses `--throughput` to require this search at 256/60, 512/60, 2048/60, 2048/120 or 8192/120 (starts/steps). Provide `--warp-reduce` and a positive `--streams` count. Incompatible options fail before screening. Keep standard runs in separate directories. Even `--standard --overwrite` cannot take over a throughput checkpoint.
 
 Shoal supports up to 128 atoms and 32 torsions per ligand. Each formatted
 output pose must fit the checkpoint limit of 140,000 bytes. Long PDBQT

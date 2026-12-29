@@ -4,25 +4,29 @@ Shoal docks prepared small molecules into protein binding sites on a GPU. It sup
 
 [First docking job](#run-your-first-docking-job) · [Screen a library](#screen-a-ligand-library) · [Maximize GPU throughput](#maximize-gpu-throughput) · [Resume a CUDA screen](#checkpoint-a-cuda-screen) · [Scoring functions](#choose-a-scoring-function) · [Flexible docking](#dock-with-flexible-receptor-side-chains)
 
-## Quick start for CUDA screening in v1.0.1
+## Quick start for CUDA screening in v1.1.0
 
 [Install the bundle or set up the source version](#1-set-up-cuda) on Windows or Linux x86-64. For a precompiled bundle, replace `shoal` with `.\shoal.exe` in Windows PowerShell or `./shoal` on Linux. From source, use `shoal` or `python -m shoal`. New to docking? [Try one bundled ligand first](#run-your-first-docking-job).
 
-**Optional search.** `--throughput` changes how Shoal generates and refines poses. Scores and poses can differ from the standard search even with the same seed. Check pose recovery or enrichment on your target before screening a large library.
-
-**1. Tune the CUDA lanes (streams).** Use your receptor, box and a directory of prepared ligand PDBQTs. Run this pilot on an idle GPU with a fresh report path.
+**Screen a library.** Put one prepared ligand PDBQT per file in a flat `ligands/` directory. Keep the rigid receptor outside it. Choose a new output directory that does not yet exist.
 
 ```sh
-shoal autotune --throughput --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --seed 42 --sample-size 2048 --report throughput.json
+shoal --backend cuda --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --out-dir screen
 ```
 
-**2. Screen the library.** The throughput pilot retests the three fastest successful layouts twice each. The RTX 4090 example used eight streams and a batch cap of 64. Replace both with the values on your pilot's `Recommended:` line. Choose a new output directory.
+For eligible one-pose CUDA screens with default Vina scoring, Shoal prints `Automatically selected --throughput` and checkpoints completed batches. Open `screen/scores.csv` when the run finishes. To continue an interrupted throughput run, repeat the command with `--resume` and keep all inputs unchanged.
+
+**Choose the search.** The search budgets eligible for automatic throughput are **256/60, 512/60, 2048/60, 2048/120 and 8192/120** (starts/steps). Keep fixed refinement with three rounds, 48 finalists and 54 final steps. Shoal supplies warp reduction, one worker, a batch cap of 32 and a [stream count based on the budget and cap](docs/throughput.md#prepare-a-full-screen).
+
+At 512/60 both searches start with 512 poses and take 60 steps per grid pass. In each of the next three rounds, throughput refines 128 perturbed poses instead of 256. It favors higher-ranked parents and reuses some gradient calculations for small ligands. Both searches use the same Vina scoring formula, but can return different poses and scores at the same seed. Check recovery or enrichment on your target. To reproduce the standard search, add `--standard` and keep the original settings. See [conventional and streamed controls](#maximize-gpu-throughput).
+
+**Optional benchmark.** Automatic selection runs no timing trials. To measure layouts on your GPU, use a representative library and a new report path.
 
 ```sh
-shoal --throughput --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --seed 42 --workers 1 --streams 8 --batch 64 --out-dir screen
+shoal autotune --backend cuda --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --report throughput.json
 ```
 
-Open `screen/scores.csv` to find the scores and pose paths. If interrupted, keep all inputs unchanged and [repeat the command with `--resume`](#checkpoint-a-cuda-screen). See [how the pilot selects a layout](docs/stream-tuning.md#tune-the-throughput-search).
+Check the search on the `Recommended:` line. Copy its flags into a new screen with a fresh output path. See [how the pilot selects a layout](docs/stream-tuning.md#tune-the-throughput-search).
 
 [Read the preprint](https://arxiv.org/abs/2612.07960) · [How to cite Shoal](#citation)
 
@@ -32,7 +36,7 @@ Open `screen/scores.csv` to find the scores and pose paths. If interrupted, keep
 
 ## Install
 
-Choose a precompiled archive from [Shoal v1.0.1](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.0.1) or [install from source](#build-from-source). All four bundles support OpenCL. The Windows and Linux x86-64 bundles include the CUDA stream helper and tuner. **Bundle users can skip compilation.** For CUDA, [run `install-cuda` once](#1-set-up-cuda).
+Choose a precompiled archive from [Shoal v1.1.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.1.0) or [install from source](#build-from-source). All four bundles support OpenCL. The Windows and Linux x86-64 bundles include the CUDA stream helper and tuner. **Bundle users can skip compilation.** For CUDA, [run `install-cuda` once](#1-set-up-cuda).
 
 | Platform | Release archive |
 | --- | --- |
@@ -107,7 +111,12 @@ Open `scores.csv` in the output directory for one row per input in input order. 
 
 ## Maximize GPU throughput
 
-**Choose the search before tuning.** The five steps below use the standard search. Setting `--streams` alone keeps its search and refinement rules. For a resumable, rigid Vina screen, see [Checkpoint a CUDA screen](#checkpoint-a-cuda-screen). That opt-in search can return different poses and scores, even at the same seed.
+**Reproduce the standard search.** The five steps below use `--standard`. With the same prepared inputs, these two controls use conventional execution and three CUDA streams respectively. Keep the seed, hardware and build fixed when comparing results. A positive stream count alone can still select [throughput](#checkpoint-a-cuda-screen).
+
+```sh
+shoal --standard --backend cuda --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --warp-reduce --workers 1 --batch 32 --streams 0 --out-dir standard-workers
+shoal --standard --backend cuda --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --warp-reduce --workers 1 --batch 32 --streams 3 --out-dir standard-streams
+```
 
 For a large library on an NVIDIA GPU, start with **one CUDA process per GPU** and tune how many batches it runs at once. Each CUDA stream is a queue that processes batches of ligands. While one stream is moving data, another can run computations. Streams share one copy of the receptor grids. The best stream count depends on the GPU, the molecules and how quickly the host can read and write files. If you already have CUDA and a ligand directory, jump to [the tuner](#4-find-the-best-stream-count-and-batch-size).
 
@@ -115,14 +124,14 @@ For a large library on an NVIDIA GPU, start with **one CUDA process per GPU** an
 
 Use an NVIDIA driver compatible with CUDA 12.9 on Windows or Linux x86-64. Select the GPU number printed by `shoal --backend cuda --list-devices`. The examples below use device 0.
 
-**Precompiled v1.0.1 bundle.** Open a terminal in the extracted `shoal/` directory and run the commands for your platform. The first command downloads the CUDA runtime into `cuda-runtime/`. Use `.\shoal.exe` on Windows or `./shoal` on Linux wherever the examples below use `shoal`.
+**Precompiled v1.1.0 bundle.** Open a terminal in the extracted `shoal/` directory and run the commands for your platform. The first command downloads the CUDA runtime into `cuda-runtime/`. Use `.\shoal.exe` on Windows or `./shoal` on Linux wherever the examples below use `shoal`.
 
 | Platform | One-time setup | Check the GPU |
 | --- | --- | --- |
 | Windows PowerShell | `.\shoal.exe install-cuda` | `.\shoal.exe --backend cuda --list-devices` |
 | Linux | `./shoal install-cuda` | `./shoal --backend cuda --list-devices` |
 
-**Source installation.** Extract the source archive from [v1.0.1](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.0.1). Open its root directory and activate a Python 3.10+ virtual environment. For streams, use MSVC x64 with the Windows SDK or g++ 11 or newer. See the [Linux walkthrough](docs/linux-streams.md) for system packages.
+**Source installation.** Extract the source archive from [v1.1.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.1.0). Open its root directory and activate a Python 3.10+ virtual environment. For streams, use MSVC x64 with the Windows SDK or g++ 11 or newer. See the [Linux walkthrough](docs/linux-streams.md) for system packages.
 
 ```sh
 python -m pip install -e ".[cuda]"
@@ -135,7 +144,7 @@ python -m shoal --backend cuda --list-devices
 
 For a fast first pass, try **512 starts, 60 steps and one output pose** with the default Vina scoring function. This searches fewer starting poses than the default of 2,048. Check pose recovery or enrichment on a representative set for your target before screening the full library. Keep this budget fixed while tuning the GPU.
 
-Standard CUDA streaming supports a **rigid receptor** with default Vina weights, fixed refinement, `--warp-reduce` and `--num-modes 1`. Supported starts/steps combinations are 256/60, 512/60, 1024/60, 2048/60 and 2048/120. Leave rounds, finalists, final refinement, sorting and shape specialization at their defaults.
+Standard CUDA streaming supports a **rigid receptor** with default Vina weights, fixed refinement, `--warp-reduce` and `--num-modes 1`. The examples use 512 starts and 60 steps. Leave rounds, finalists, final refinement, sorting and shape specialization at their defaults.
 
 ### 3. Point Shoal at your ligand directory
 
@@ -172,7 +181,7 @@ find "$PWD/ligands" -maxdepth 1 -type f -name '*.pdbqt' | LC_ALL=C sort > ligand
 Run this optional pilot on an idle GPU with your receptor, box and ligand directory. It samples up to 2,048 ligands. Use at least 1,280 distinct input files to fill all 20 streams at the largest batch size.
 
 ```sh
-shoal autotune --tune-streams --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --sample-size 2048 --report tuning.json
+shoal autotune --standard --tune-streams --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --sample-size 2048 --report tuning.json
 ```
 
 The tuner tries **1–20 streams** with **16, 32 and 64 ligands per batch**. A higher number of streams can help overlap transfers, but each active batch also needs GPU memory. It checks the scores and pose files against a conventional one-worker run byte for byte, then retests the two fastest successful configurations twice each. The `Recommended:` line gives the winner by median throughput over three trials. Shoal never starts a pilot automatically or changes your defaults.
@@ -182,7 +191,7 @@ The tuner tries **1–20 streams** with **16, 32 and 64 ligands per batch**. A h
 Replace `--workers 1 --batch 64 --streams 3` below with the worker, batch and stream flags from your recommendation. If you skip tuning, the example is a starting point. A recommendation of `--streams 0` selects conventional workers.
 
 ```sh
-shoal --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --workers 1 --batch 64 --streams 3 --out-dir docked-cuda
+shoal --standard --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --workers 1 --batch 64 --streams 3 --out-dir docked-cuda
 ```
 
 In a separate RTX 4090 benchmark, three streams with a batch cap of 64 screened 100,000 prepared ZINC ligands against 2BM2 at a median **2,469 ligands/s** over three runs. This includes reading the prepared files and writing poses. Rates depend on molecular complexity, GPU, host CPU and storage.
@@ -193,9 +202,9 @@ The stream tuner exercises the same path as a regular CLI screen. Retune when yo
 
 ### Checkpoint a CUDA screen
 
-Use `--throughput` to run a different 512-start, 60-step search and save completed work as you go. It generates fewer mutations and reuses some gradients for small ligands. Check pose recovery or enrichment on your target before a large run. **Both `--throughput` and `--resume` are off by default.**
+Automatic throughput and explicit `--throughput` use the same checkpoint format. To require that search and reject incompatible settings, specify `--throughput --warp-reduce` and a positive stream count. Use [the supported budgets and settings](docs/throughput.md#prepare-a-full-screen).
 
-[Set up CUDA](#1-set-up-cuda) with the v1.0.1 bundle or source installation. Put prepared ligand PDBQTs directly in `ligands/` and keep the receptor outside it. From the bundle or source root, try the included 1IEP receptor and a fresh output directory.
+[Set up CUDA](#1-set-up-cuda) with the v1.1.0 bundle or source installation. Put prepared ligand PDBQTs directly in `ligands/` and keep the receptor outside it. From the bundle or source root, try the included 1IEP receptor and a fresh output directory.
 
 ```sh
 shoal --throughput --backend cuda --device 0 --warp-reduce --receptor examples/1iep/receptor.pdbqt --config examples/1iep/box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --seed 42 --workers 1 --streams 8 --batch 64 --out-dir screen-1iep
@@ -205,7 +214,7 @@ Eight streams is an example. For a full library, [tune with `shoal autotune --th
 
 **Keep all inputs unchanged, even ligands that have yet to run.** If interrupted, keep the entire output directory, including `.shoal/`, and rerun the same command with `--resume` appended. Shoal verifies the ordered paths, receptor, configuration, search settings and contents of committed ligands. It cannot detect edits to unstarted ligands at the same paths.
 
-Resume with the same Shoal build that started the screen. On Windows, v1.0.1 recovers empty pose files left by a forced stop before the final score table is written. See the [recovery guide](docs/throughput.md#resume-after-an-interruption) for screens started under v1.0.0.
+Resume with the same Shoal build that started the screen. On Windows, Shoal recovers empty pose files left by a forced stop before the final score table is written. See the [recovery guide](docs/throughput.md#resume-after-an-interruption) for screens started under v1.0.0.
 
 On completion, open `screen-1iep/scores.csv` and follow each `pose_path` to the individual PDBQT in a `part-*` subdirectory. See the [two-ligand example, input requirements and recovery instructions](docs/throughput.md).
 
@@ -230,10 +239,11 @@ On completion, open `screen-1iep/scores.csv` and follow each `pose_path` to the 
 | `--num-modes` | 9 | Maximum number of poses written per ligand. |
 | `--seed` | 42 | Random seed for the pose search. |
 | `--workers` | 7 | Maximum processes per GPU for conventional runs. Streaming uses one. |
-| `--streams` | 0 | Set 1–20 to overlap batches in one CUDA process. Zero selects conventional execution. |
-| `--batch` | 16 | Maximum ligands per batch. Streaming defaults to 64 and accepts 2–64. |
-| `--throughput` | Off | Select the checkpointed 512/60 search for supported rigid CUDA screens. |
-| `--resume` | Off | Continue an existing `--throughput` screen from its checkpoint. |
+| `--streams` | Automatic if eligible, otherwise 0 | Set 1–20 with `--warp-reduce` to overlap batches. Zero selects conventional workers. |
+| `--batch` | 16 conventional | Automatic throughput defaults to 32 with streams omitted. Explicit positive stream counts default to 64. Streaming accepts 2–64. |
+| `--standard` | Off | Keep the standard search with conventional workers or streams. |
+| `--throughput` | Automatic if eligible | Require checkpointed throughput with an explicit stream count for docking. |
+| `--resume` | Off | Continue an automatic or explicit throughput checkpoint. |
 
 In conventional runs, each worker receives a **disjoint** set of ligands and creates its own GPU context. Shoal starts at most one worker per full batch. Single-ligand runs stay in one process. Set `--workers 1` to use one GPU context. If a GPU has limited memory, try fewer workers or a smaller batch cap.
 
@@ -251,7 +261,7 @@ For the checkpointed search, use the [throughput pilot](docs/stream-tuning.md#tu
 
 ## Experimental CUDA backend
 
-[Set up CUDA for the v1.0.1 bundle or source installation](#1-set-up-cuda) on Windows or Linux x86-64 with a CUDA 12.9-compatible NVIDIA driver. When moving a bundle, keep `cuda-runtime/` and `_internal/` with the executable.
+[Set up CUDA for the v1.1.0 bundle or source installation](#1-set-up-cuda) on Windows or Linux x86-64 with a CUDA 12.9-compatible NVIDIA driver. When moving a bundle, keep `cuda-runtime/` and `_internal/` with the executable.
 
 Check the GPU, then run the prepared example:
 
@@ -260,7 +270,7 @@ shoal --backend cuda --list-devices
 shoal --backend cuda --warp-reduce --receptor examples/1iep/receptor.pdbqt --ligand examples/1iep/ligand.pdbqt --config examples/1iep/box.txt --out 1iep_cuda.pdbqt
 ```
 
-For library screening, add `--backend cuda --warp-reduce` to the
+For standard library screening, add `--standard --backend cuda --warp-reduce` to the
 screening command. Pass the same flags to [the autotuner](#4-find-the-best-stream-count-and-batch-size)
 to select a schedule for your workload. CUDA compiles and caches
 its kernels on first use. Backend selection can change the poses and scores
@@ -332,7 +342,7 @@ Use the box and residue IDs appropriate for your receptor. Every output model in
 
 ## Build from source
 
-Download and extract the **Source code** archive from [Shoal v1.0.1](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.0.1). Open a terminal in the directory containing `pyproject.toml` and activate a Python 3.10+ virtual environment. Release builds use Python 3.12.
+Download and extract the **Source code** archive from [Shoal v1.1.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.1.0). Open a terminal in the directory containing `pyproject.toml` and activate a Python 3.10+ virtual environment. Release builds use Python 3.12.
 
 For CUDA streams or `--throughput`, follow [the source installation for CUDA](#1-set-up-cuda). For OpenCL on Windows or Linux, run the following.
 

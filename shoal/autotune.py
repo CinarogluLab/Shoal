@@ -48,7 +48,8 @@ def add_options(parser):
                        help="maximum ligands sampled per trial (default: 2048 for streams, 1024 otherwise)")
     group.add_argument("--tune-streams", action=BooleanOptionalAction,
                        help="require CUDA stream tuning or disable it (default: automatic for eligible "
-                            "CUDA screens with --warp-reduce --num-modes 1 and the native host library)")
+                            "CUDA screens with --num-modes 1 and the native host library. "
+                            "Standard streams also require --warp-reduce.)")
     group.add_argument("--stream-counts", type=int, metavar="N", nargs="+", choices=range(1, _MAX_STREAMS + 1),
                        help=f"require stream tuning and choose counts to test (default: 1–{_MAX_STREAMS})")
     group.add_argument("--worker-counts", type=int, nargs="+",
@@ -220,11 +221,27 @@ def _report(args, search, gpu, sample_size, winner, measurements):
             "score_csv": "exact scores by ligand" if args.throughput else "byte-identical",
             "poses_per_trial": sample_size, "pose_files": "byte-identical",
         }
-        if args.throughput:
-            report["search"]["throughput"] = True
+    if args.backend == "cuda":
+        report["search"]["throughput"] = args.throughput
     with open_output(args.report, overwrite=False) as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")
+
+
+def _select_search(args, count):
+    """Only switch searches when the requested grid can run a throughput trial."""
+    if (args.throughput or args.standard or args.backend != "cuda"
+            or args.tune_streams is False or args.worker_counts):
+        return
+    batches = args.batch_sizes or _STREAM_BATCHES
+    streams = min(args.stream_counts or (1,))
+    if any(not 2 <= cap <= 64 for cap in batches) or min(batches) * streams > count:
+        return
+    trial = _trial_args(args, 1, min(batches), streams)
+    selected = cli._auto_throughput(trial, tuning=True)
+    if selected is not None:
+        args.throughput = True
+        args.warp_reduce = selected.warp_reduce
 
 
 def _use_streams(args, count):
@@ -278,6 +295,8 @@ def tune(args, center, size, search, num_modes, gnina):
     grids = (args.worker_counts or (), args.batch_sizes or ())
     if (args.sample_size is not None and args.sample_size < 2) or any(value < 1 for grid in grids for value in grid):
         raise ValueError("Use at least two sampled ligands and positive worker counts and batch sizes")
+    if args.report:
+        cli._check_checkpoint_folder(args.report.parent)
     if args.report and (args.report.exists() or args.report.is_symlink()):
         raise ValueError(f"Tuning report already exists: {args.report}")
     if args.report and not args.report.parent.is_dir():
@@ -285,6 +304,8 @@ def tune(args, center, size, search, num_modes, gnina):
 
     ligands = _ligand_paths(args)
     count = min(args.sample_size or 2048, len(ligands))
+    requested_throughput = args.throughput
+    _select_search(args, count)
     args.tune_streams = _use_streams(args, count)
     if not args.tune_streams and args.sample_size is None:
         count = min(1024, count)
@@ -299,6 +320,7 @@ def tune(args, center, size, search, num_modes, gnina):
         if not ligand.is_file():
             raise ValueError(f"Input file does not exist or is not a file: {ligand}")
 
+    cli._announce_search(args, requested_throughput=requested_throughput)
     gpu = _device(args.device, args.backend)
     _log(f"Tuning {gpu.name} ({args.backend}) with {count} ligands, "
          f"{search.starts} starts, {search.steps} steps")
@@ -334,8 +356,8 @@ def tune(args, center, size, search, num_modes, gnina):
     if args.tune_streams:
         flags += f" --streams {winner[2]} --backend cuda --warp-reduce"
         flags += f" --starts {search.starts} --steps {search.steps} --num-modes {num_modes}"
-        if args.throughput:
-            flags += " --throughput"
+    if args.backend == "cuda":
+        flags += " --throughput" if args.throughput else " --standard"
     _log(f"Recommended: {flags} ({rate:.2f} ligands/s, median of 3 trials)")
     if args.report:
         _report(args, search, gpu, count, winner, measurements)

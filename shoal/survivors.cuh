@@ -1,23 +1,31 @@
-// CUDA pose selection. The host limits each population to 2048 in _search_batch.
+// CUDA pose selection. Normal batches use one block per ligand. Streamed
+// populations above 2048 use up to four independently sorted runs per ligand.
 // The geometry, tie keys and uncertain-distance fallback match stock Shoal.
 // Job layout is the 10-integer rigid-receptor layout used in relax_batch.
 // Packet per ligand: count, status (0 ok, 1 ambiguous, 2 invalid), indices, pose states.
-extern "C" __global__ void rank_resident(const float2 *scores, const int *jobs,
-                                          uint *keys, int *packet, int stride) {
-    const int id = blockIdx.x, lane = threadIdx.x;
-    const int *job = jobs + 10 * id;
-    scores += job[4];
-    packet += stride * id;
-    __shared__ ulong block[2048];
-    const int size = job[2] <= 512 ? 512 : (job[2] <= 1024 ? 1024 : 2048);
-    if (lane == 0) packet[0] = packet[1] = 0;
+constexpr int RESIDENT_RUN = 2048;  // Also the single-block limit in _selection_graph.
+
+DEVICE int resident_order_offset(const int *job, int id) {
+#ifdef SHOAL_CUDA_PIPELINE
+    return job[4];  // Orders are packed exactly like the per-pose scores.
+#else
+    return id * RESIDENT_RUN;
+#endif
+}
+
+DEVICE void rank_run(const float2 *scores, int start, int count, int *status, ulong *block) {
+    const int lane = threadIdx.x;
+    const int size = count <= 512 ? 512 : (count <= 1024 ? 1024 : RESIDENT_RUN);
+    if (lane == 0) *status = 0;
     __syncthreads();
     for (int i=lane; i<size; i+=256) {
         ulong key = ~0ULL;
-        if (i < job[2]) {
-            float2 s = scores[i];
-            if (!isfinite(s.x) || !isfinite(s.y)) atomicExch(packet+1, 2);
-            key = score_key(s.x+s.y, i);
+        if (i < count) {
+            float2 s = scores[start+i];
+            // A non-finite component or overflow of two finite terms invalidates the sum.
+            const float total = __fadd_rn(s.x, s.y);
+            if (!isfinite(total)) atomicExch(status, 2);
+            key = score_key(total, start+i);
         }
         block[i] = key;
     }
@@ -32,8 +40,68 @@ extern "C" __global__ void rank_resident(const float2 *scores, const int *jobs,
             __syncthreads();
         }
     }
-    for (int i=lane; i<job[2]; i+=256) keys[id*2048+i] = (uint)block[i];
 }
+
+extern "C" __global__ void rank_resident(const float2 *scores, const int *jobs,
+                                          uint *keys, int *packet, int stride) {
+    const int id = blockIdx.x, lane = threadIdx.x;
+    const int *job = jobs + 10 * id;
+    packet += stride * id;
+    __shared__ ulong block[RESIDENT_RUN];
+    if (lane == 0) packet[0] = 0;
+    rank_run(scores + job[4], 0, job[2], packet+1, block);
+    keys += resident_order_offset(job, id);
+    for (int i=lane; i<job[2]; i+=256) keys[i] = (uint)block[i];
+}
+
+#ifdef SHOAL_CUDA_PIPELINE
+// Keep the full score/index keys until the merge. Each live run gets its
+// own status word in the packet, borrowing unused index slots until pick.
+extern "C" __global__ void rank_resident_runs(const float2 *scores, const int *jobs,
+                                              ulong *runs, int *packet, int stride) {
+    const int id = blockIdx.y, start = blockIdx.x * RESIDENT_RUN;
+    const int *job = jobs + 10 * id;
+    const int count = min(RESIDENT_RUN, job[2] - start);
+    if (count <= 0) return;
+    __shared__ ulong block[RESIDENT_RUN];
+    rank_run(scores + job[4], start, count, packet + stride*id + 1 + blockIdx.x, block);
+    runs += job[4] + start;
+    for (int i=threadIdx.x; i<count; i+=256) runs[i] = block[i];
+}
+
+// Each key is unique within a ligand, including ties and signed zeros.
+// Its global rank is its local rank plus the number of smaller keys in
+// every other run. Padding never leaves shared memory.
+extern "C" __global__ void merge_resident_runs(const int *jobs, const ulong *runs,
+                                               uint *keys, int *packet, int stride) {
+    const int id = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int *job = jobs + 10 * id;
+    const int count = job[2];
+    if (i >= count) return;
+    if (i == 0) {
+        packet += stride * id;
+        int status = packet[1];
+        for (int j=1; j*RESIDENT_RUN<count; ++j) status |= packet[1+j];
+        packet[0] = 0;
+        packet[1] = status;
+    }
+    runs += job[4];
+    const ulong key = runs[i];
+    const int base = (i / RESIDENT_RUN) * RESIDENT_RUN;
+    int rank = i - base;
+    for (int start=0; start<count; start+=RESIDENT_RUN) {
+        if (start == base) continue;
+        int lo = start, hi = min(start+RESIDENT_RUN, count);
+        while (lo < hi) {
+            int mid = (lo+hi)/2;
+            if (runs[mid] < key) lo = mid+1;
+            else hi = mid;
+        }
+        rank += lo-start;
+    }
+    keys[job[4]+rank] = (uint)key;
+}
+#endif
 
 // Compute the triangular matrix of conflicts for every live ligand in a window.
 extern "C" __global__ void pair_resident(const float4 *coords, const int *jobs,
@@ -50,7 +118,7 @@ extern "C" __global__ void pair_resident(const float4 *coords, const int *jobs,
     int num = heavy[0];
     float cutoff = __int_as_float(heavy[1]), tolerance = __int_as_float(heavy[2]);
     coords += job[5];
-    keys += id*2048+start;
+    keys += resident_order_offset(job, id)+start;
     int q = blockIdx.x*32+lane;
     uint flag = 0;
     if (q < rows && q > pivot-previous) {
@@ -81,7 +149,7 @@ extern "C" __global__ void pick_resident(const int *jobs, const uint *keys, int 
     if (packet[1] || previous >= target || rows <= 0) return;
     const int words = window/32;
     mask += id*(window+target)*words;
-    keys += id*2048+start;
+    keys += resident_order_offset(jobs + 10*id, id)+start;
     __shared__ uint blocked[12], uncertain[12];
     int chosen = previous;
     for (int w=0; w<words; ++w) {

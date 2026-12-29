@@ -3,6 +3,7 @@
 import argparse
 import csv
 from contextlib import ExitStack, contextmanager, nullcontext
+from copy import copy
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -102,7 +103,7 @@ def _parser(*, tuning=False):
                    "or tune worker processes and batch size for other jobs."
                    if tuning else "Dock prepared PDBQT ligands on an OpenCL or CUDA GPU.")
     parser = argparse.ArgumentParser(
-        prog="shoal autotune" if tuning else None, description=description,
+        prog="shoal autotune" if tuning else None, description=description, allow_abbrev=False,
         epilog=None if tuning else "For optional batch tuning, run shoal autotune --help.",
     )
     parser.add_argument("--version", action="version", version=f"Shoal {__version__}")
@@ -124,12 +125,13 @@ def _parser(*, tuning=False):
         outputs = inputs.add_mutually_exclusive_group()
         outputs.add_argument("--out", type=Path, help="output PDBQT for one ligand")
         outputs.add_argument("--out-dir", type=Path,
-                             help="directory for <ligand>_out.pdbqt files (library default: ./docked)")
+                             help="library output directory (standard default: ./docked). Automatic "
+                                  "throughput requires an explicit new directory or --resume.")
         inputs.add_argument("--summary", type=Path, help="score CSV path (library default: <out-dir>/scores.csv)")
         inputs.add_argument("--quiet", action="store_true", help="suppress per-ligand progress messages")
         inputs.add_argument("--overwrite", action="store_true", help="replace existing pose and score files")
         inputs.add_argument("--resume", action="store_true",
-                            help="continue a matching --throughput checkpoint in --out-dir")
+                            help="continue a matching throughput checkpoint in --out-dir")
 
     scoring = parser.add_argument_group("Scoring")
     scoring.add_argument("--scoring", choices=SCORING_FUNCTIONS, default="vina",
@@ -143,12 +145,17 @@ def _parser(*, tuning=False):
     scoring.add_argument("--gnina-receptor", type=Path, help="receptor structure for GNINA when using --maps")
 
     search = parser.add_argument_group("Search and refinement")
-    search.add_argument("--throughput", action="store_true",
-                        help="opt into a different, faster search for fixed 512/60 rigid Vina "
-                             "(--backend cuda --warp-reduce --num-modes 1 --ligand-dir). "
-                             + ("Tune only positive CUDA stream counts." if tuning else
-                                "Requires positive --streams and a fresh --out-dir. Writes "
-                                "checkpointed individual poses and scores.csv."))
+    mode = search.add_mutually_exclusive_group()
+    mode.add_argument("--standard", action="store_true",
+                      help="keep the standard search, including with CUDA streams. Otherwise eligible "
+                           "rigid CUDA Vina directory screens with --num-modes 1 can automatically "
+                           "use a different, checkpointed throughput search.")
+    mode.add_argument("--throughput", action="store_true",
+                      help="require throughput search at a supported fixed budget with --backend cuda "
+                           "--warp-reduce --num-modes 1 --ligand-dir. "
+                           + ("Tune only positive CUDA stream counts." if tuning else
+                              "Requires positive --streams and a fresh --out-dir or --resume. "
+                              "Writes individual poses and scores.csv."))
     defaults = Search()
     search.add_argument("--starts", type=int, default=defaults.starts,
                         help="initial poses per ligand (default: %(default)s)")
@@ -178,7 +185,8 @@ def _parser(*, tuning=False):
         gpu.add_argument("--list-devices", action="store_true", help="list GPUs for the selected backend and exit")
         gpu.add_argument("--streams", type=int, metavar="N", choices=range(_MAX_STREAMS + 1), default=0,
                          help=f"CUDA batch streams in one process (1–{_MAX_STREAMS}, Windows or Linux x86-64 native build, "
-                              "fixed rigid top-1 Vina). 0 uses the conventional worker path.")
+                              "fixed rigid top-1 Vina). Explicit 0 uses conventional workers. "
+                              "Automatic throughput uses up to 3 streams and batch 32 by default.")
         gpu.add_argument("--batch", type=int, default=16, help="ligands per worker's GPU batch (default: %(default)s)")
         gpu.add_argument("--workers", type=int, default=7,
                          help="maximum concurrent processes on the selected GPU (default: %(default)s)")
@@ -601,32 +609,32 @@ def _dispatch(args, center, size, shards, search, candidate_modes, gnina, summar
 
 
 def _stream_requirements(args):
-    """Limit the opt-in batch pipeline to supported rigid screening configurations."""
-    from ._cuda_pipeline import _STREAM_BUDGETS
+    """Validate the selected search against its own supported CUDA budgets."""
+    from . import _cuda_pipeline as pipeline
 
-    if getattr(args, "throughput", False):
-        if not 1 <= getattr(args, "streams", 0) <= _MAX_STREAMS:
-            raise ValueError(f"--throughput requires --streams 1 through {_MAX_STREAMS}")
-        if (args.starts, args.steps) != (512, 60):
-            raise ValueError("--throughput requires --starts 512 --steps 60")
+    throughput = getattr(args, "throughput", False)
+    budgets = pipeline._THROUGHPUT_BUDGETS if throughput else pipeline._STREAM_BUDGETS
+    flag = "--throughput" if throughput else "--streams"
+    if throughput and not 1 <= getattr(args, "streams", 0) <= _MAX_STREAMS:
+        raise ValueError(f"--throughput requires --streams 1 through {_MAX_STREAMS}")
+    if (args.starts, args.steps) not in budgets:
+        choices = ", ".join(f"{starts}/{steps}" for starts, steps in budgets)
+        raise ValueError(f"{flag} requires fixed refinement at one of {choices} (starts/steps)")
     if args.backend != "cuda" or args.workers != 1 or not args.warp_reduce:
         raise ValueError("--streams requires --backend cuda --workers 1 --warp-reduce")
     if (args.scoring != "vina" or args.vina_weights or args.flex or args.maps or args.gnina_rescore
             or args.num_modes != 1 or args.share_receptor_maps is True):
         raise ValueError("--streams requires rigid default Vina scoring and --num-modes 1")
     if (args.staged or args.auto_stage or args.no_sort_batches or args.no_shapes
-            or (args.starts, args.steps) not in _STREAM_BUDGETS
             or (args.rounds, args.finalists, args.refine_steps) != (3, 48, 54)):
-        if getattr(args, "throughput", False):
-            raise ValueError("--throughput requires fixed refinement with --rounds 3 --finalists 48 "
-                             "--refine-steps 54, default shapes and batch sorting")
-        budgets = ", ".join(f"{starts}/{steps}" for starts, steps in _STREAM_BUDGETS)
-        raise ValueError(f"--streams requires fixed refinement at one of {budgets} (starts/steps) "
-                         "with default rounds, finalists, final steps, shapes and sorting")
+        raise ValueError(f"{flag} requires fixed refinement with --rounds 3 --finalists 48 "
+                         "--refine-steps 54, default shapes and batch sorting")
     if not 2 <= args.batch <= 64 or args.seed < 0:
         raise ValueError("--streams needs a batch cap between 2 and 64 and a nonnegative seed")
     from ._stream_cli import check_host
 
+    if not pipeline.supported_platform():
+        raise ValueError("--streams requires Windows or Linux x86-64")
     check_host()
 
 
@@ -634,7 +642,7 @@ def _throughput_options(args, tuning):
     """Reject conflicting modes before device discovery, rescoring or output planning."""
     if not args.throughput:
         if getattr(args, "resume", False):
-            raise ValueError("--resume requires --throughput")
+            raise ValueError("--resume requires an eligible automatic or explicit --throughput screen")
         return
     if "SHOAL_CUDA_POSES_PER_BLOCK" in os.environ:
         raise ValueError("Unset SHOAL_CUDA_POSES_PER_BLOCK before using --throughput")
@@ -654,20 +662,103 @@ def _throughput_options(args, tuning):
                          "without --out, --summary or --overwrite")
 
 
+def _auto_throughput(args, *, tuning=False):
+    """Try the strict throughput preflight on a copy, before any output or device work."""
+    if args.standard or args.throughput or args.backend != "cuda" or args.streams == 0:
+        return None
+    from ._cuda_pipeline import _AUTO_THROUGHPUT_BUDGETS
+
+    if (args.starts, args.steps) not in _AUTO_THROUGHPUT_BUDGETS:
+        return None
+    candidate = copy(args)
+    candidate.throughput = True
+    if tuning or args.streams is None:
+        candidate.warp_reduce = True
+    if args.streams is None:
+        if args.workers is None:
+            candidate.workers = 1
+        if args.batch is None:
+            candidate.batch = 32
+        # Lane storage grows with the initial population. Keep the schedule
+        # deterministic so a resume never depends on current free device memory.
+        large = args.starts >= 8192 or args.starts * candidate.batch > 2048 * 32
+        candidate.streams = 1 if large else 3
+    try:
+        _throughput_options(candidate, tuning)
+        _stream_requirements(candidate)
+    except ValueError as exc:
+        if getattr(args, "resume", False):
+            raise ValueError(f"--resume requires a compatible --throughput screen. {exc}") from exc
+        return None
+    if not tuning and not args.resume and (args.out_dir.exists() or args.out_dir.is_symlink()):
+        raise ValueError("Automatic --throughput requires a fresh --out-dir. Use --resume for a "
+                         "matching checkpoint or --standard for the standard search.")
+    return candidate
+
+
+def _announce_search(args, *, requested_throughput):
+    """Identify the search once, even when per-ligand progress is disabled."""
+    if not args.throughput:
+        _log("Using --standard search.", error=True)
+    elif requested_throughput:
+        _log("Using --throughput search.", error=True)
+    else:
+        _log("Automatically selected --throughput search. Use --standard for the standard search.",
+             error=True)
+
+
+def _schedule(args, parser):
+    """Apply defaults only to omitted options."""
+    if args.streams:
+        if args.workers is None:
+            args.workers = 1
+        if args.batch is None:
+            args.batch = 64
+    selected = _auto_throughput(args)
+    if selected is not None:
+        return selected
+    for name in ("workers", "batch", "streams"):
+        if getattr(args, name) is None:
+            setattr(args, name, parser.get_default(name))
+    return args
+
+
+def _check_checkpoint_folder(folder):
+    """Keep unrelated output and tuning reports out of a checkpoint tree."""
+    folder = folder.resolve()
+    for root in (folder, *folder.parents):
+        if (root / ".shoal" / "results.sqlite").exists():
+            raise ValueError(f"Throughput checkpoint in {root}. Choose a destination outside the "
+                             "checkpoint directory or use --resume to continue the screen.")
+
+
+def _check_standard_output(args):
+    """Keep standard writes away from checkpoint data, even before scores.csv exists."""
+    folders = {path.parent for path in (args.out, args.summary) if path is not None}
+    if args.out_dir is not None:
+        folders.add(args.out_dir)
+    elif args.out is None:
+        if args.ligand_dir or args.ligand_index or len(args.ligand or ()) > 1:
+            folders.add(Path("docked"))
+        elif args.ligand:
+            folders.add(args.ligand[0].parent)
+    for folder in folders:
+        _check_checkpoint_folder(folder)
+
+
 def main(argv=None):
     """Run the CLI and return a process exit status."""
     argv = list(sys.argv[1:] if argv is None else argv)
     tuning = argv[:1] == ["autotune"]
     parser = _parser(tuning=tuning)
-    if "--throughput" in argv or "--resume" in argv:
-        # Never mistake an abbreviated scheduling option for an omitted default.
-        parser.allow_abbrev = False
-    args = parser.parse_args(argv[1:] if tuning else argv)
+    # Preserve the public parser defaults while distinguishing explicit values,
+    # including --workers 7, --batch 16 and --streams 0.
+    options = None if tuning else argparse.Namespace(workers=None, batch=None, streams=None)
+    args = parser.parse_args(argv[1:] if tuning else argv, namespace=options)
     try:
-        if args.throughput and "--throughput" not in argv:
-            raise ValueError("Specify --throughput in full to opt into the faster search")
-        if getattr(args, "resume", False) and "--resume" not in argv:
-            raise ValueError("Specify --resume in full to continue a checkpoint")
+        requested_throughput = args.throughput
+        if not tuning:
+            args = _schedule(args, parser)
         _throughput_options(args, tuning)
         if not tuning and args.list_devices:
             available = devices() if args.backend == "opencl" else devices(args.backend)
@@ -719,13 +810,13 @@ def main(argv=None):
 
             return tune(args, center, size, search, candidate_modes, gnina)
         if args.streams:
+            _stream_requirements(args)
+        if not args.throughput:
+            _check_standard_output(args)
+        _announce_search(args, requested_throughput=requested_throughput)
+        if args.streams:
             from ._stream_cli import screen
 
-            if not any(v == "--workers" or v.startswith("--workers=") for v in argv):
-                args.workers = 1
-            if not any(v == "--batch" or v.startswith("--batch=") for v in argv):
-                args.batch = 64
-            _stream_requirements(args)
             return screen(args, center, size, search)
         jobs, summary = _plan_outputs(args, gnina)
         shards = _worker_shards(jobs, args.workers, args.batch)

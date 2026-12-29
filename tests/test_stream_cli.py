@@ -75,6 +75,7 @@ def test_stream_defaults_are_local(monkeypatch):
     args = cli._parser().parse_args([])
     assert (args.workers, args.batch, args.streams) == (7, 16, 0)
     monkeypatch.setattr(runner, "host_available", lambda: True)
+    monkeypatch.setattr("shoal._cuda_pipeline.supported_platform", lambda: True)
     seen = []
 
     def capture(options, *unused):
@@ -119,7 +120,7 @@ def test_stream_outputs_match_reference(tmp_path, starts, steps):
     # Reuse the same destination names so complete CSV bytes are comparable.
     folder = tmp_path / "out"
     for streams in (0, 1, 3, 8, 20):
-        assert cli.main([*COMMON, "--ligand-dir", str(ligands), "--out-dir", str(folder),
+        assert cli.main([*COMMON, "--standard", "--ligand-dir", str(ligands), "--out-dir", str(folder),
                          "--workers", "1", "--batch", "4", "--streams", str(streams),
                          "--starts", str(starts), "--steps", str(steps)]) == 0
         with (folder / "scores.csv").open(encoding="utf8", newline="") as stream:

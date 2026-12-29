@@ -1,6 +1,6 @@
 # Tune CUDA streams on one GPU
 
-[Set up CUDA for v1.0.1](../README.md#1-set-up-cuda). For a precompiled
+[Set up CUDA for v1.1.0](../README.md#1-set-up-cuda). For a precompiled
 bundle, use `.\shoal.exe` on Windows or `./shoal` on Linux in place of
 `shoal`. From source, use `shoal` or `python -m shoal`.
 
@@ -8,6 +8,14 @@ Use a representative sample on an idle GPU. A stream is a queue of work
 inside one CUDA process. Batches on separate streams use the same receptor
 maps but have their own pose buffers. More streams can hide time spent
 moving data, until the GPU, host or file system becomes the limiting factor.
+
+**Automatic selection and benchmarking.** A docking command chooses a search and schedule without timing alternatives. To benchmark, run `shoal autotune` separately with the same inputs and a fresh report path.
+
+```sh
+shoal autotune --backend cuda --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --report auto.json
+```
+
+For an [eligible CUDA library](throughput.md#prepare-a-full-screen), the tuner enables warp reduction and selects the [throughput pilot](#tune-the-throughput-search) if the sample fills at least one candidate layout (16 ligands with the default grid). Keep all caps within 2–64. Requesting worker counts or disabling stream tuning selects standard tuning. A small sample can also change the selected search. Check `--throughput` or `--standard` on the CUDA recommendation before reusing it. `--tune-streams` requires a stream pilot and leaves the search choice open.
 
 ## Run a pilot
 
@@ -19,7 +27,7 @@ first. Keep the receptor, box, library, GPU, seed and search settings the same
 as in production. This example requires working stream support.
 
 ```sh
-shoal autotune --tune-streams --backend cuda --warp-reduce --device 0 --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --sample-size 2048 --report tuning.json
+shoal autotune --standard --tune-streams --backend cuda --warp-reduce --device 0 --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --sample-size 2048 --report tuning.json
 ```
 
 Without `--tune-streams`, the tuner detects eligible CUDA screens and uses
@@ -64,10 +72,10 @@ temporary outputs and never changes the scoring function or search budget.
 ## Use the result
 
 Copy the recommended flags into your full screening command. For example,
-a recommendation of `--workers 1 --batch 32 --streams 7` gives
+a standard recommendation with `--workers 1 --batch 32 --streams 7` gives
 
 ```sh
-shoal --backend cuda --warp-reduce --device 0 --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --workers 1 --batch 32 --streams 7 --out-dir docked
+shoal --standard --backend cuda --warp-reduce --device 0 --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --workers 1 --batch 32 --streams 7 --out-dir docked
 ```
 
 Keep the original search settings, device and seed. A winner with
@@ -82,7 +90,7 @@ Use a representative directory of prepared ligands and the same receptor,
 box, device and seed you intend to use for the full screen. The
 [two-ligand example](throughput.md#try-the-two-example-ligands) is too small
 for a useful pilot. To fill 20 streams at cap 64, supply at least 1,280
-distinct files. Use a new JSON report path.
+distinct files. Use a new JSON report path. To require throughput during tuning, specify `--throughput --warp-reduce`. The tuner supplies the stream counts.
 
 ```sh
 shoal autotune --throughput --backend cuda --device 0 --warp-reduce --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --seed 42 --sample-size 2048 --report throughput.json
