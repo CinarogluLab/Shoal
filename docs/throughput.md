@@ -6,9 +6,9 @@ A standard run with the same seed, 512 starts and 60 steps can find different
 poses and scores. To keep the [standard CUDA search](cuda-refinement.md),
 omit `--throughput` and `--resume`. You can still use streams.
 
-## Set up Shoal v1.0.0
+## Set up Shoal v1.0.1
 
-Choose one installation from the [v1.0.0 release](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.0.0).
+Choose one installation from the [v1.0.1 release](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.0.1).
 Use Windows or Linux x86-64 with an NVIDIA driver compatible with CUDA 12.9.
 The examples use GPU 0. Check your device number before you start.
 
@@ -25,7 +25,7 @@ native helper. You can skip the source build.
 
 ### Build from source
 
-Extract the v1.0.0 source archive. In the directory containing `pyproject.toml`,
+Extract the v1.0.1 source archive. In the directory containing `pyproject.toml`,
 activate a Python 3.10+ virtual environment. Use MSVC x64 and the Windows SDK
 on Windows, or g++ 11 or newer and the [OpenCL loader](linux-streams.md#build-and-check-the-cpu-host)
 on Linux. The helper builds without `nvcc`.
@@ -137,6 +137,13 @@ shoal --throughput --backend cuda --device 0 --warp-reduce --receptor examples/1
   verify their original contents.
 - Shoal restores missing committed poses and docks only the remaining
   ligands. An interrupted batch that never committed can run again.
+- On Windows, a forced stop can leave empty pose files. Before the final
+  score table exists, Shoal checks each such path against its committed
+  batch, saves the empty files in a new folder under `.shoal/` and restores
+  the poses from the checkpoint. A nonempty conflicting file is never
+  replaced. Resume a 1.0.0 screen with that same build. If it reports a
+  conflict, keep a backup of the output directory and move only the reported
+  zero-byte pose files outside it before retrying.
 - Recovery stops on unexpected or conflicting pose files or a conflicting
   `scores.csv`. Check the original inputs and command. To change the search,
   library or layout, start in a new output directory without `--resume`.
