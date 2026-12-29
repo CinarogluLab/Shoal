@@ -1,6 +1,6 @@
 """Checkpoint single-pose throughput screens and publish individual PDBQTs.
 
-One producer formats and commits a whole GPU return before handing its bytes to
+One producer commits small sets of GPU returns before handing their bytes to
 bounded writer queues. Only the SQLite transaction acknowledges completed work.
 Resume verifies the bytes of every committed input. Keep unstarted inputs
 immutable too. The run signature covers only their ordered paths.
@@ -251,7 +251,9 @@ class Results:
         if db.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
             raise RuntimeError("Checkpointing requires a local disk with SQLite WAL support")
         db.execute("PRAGMA synchronous=FULL")
-        db.execute("PRAGMA wal_autocheckpoint=16384")
+        # Keep each WAL maintenance pass small (about 8 MiB at 8 KiB per page).
+        # This threshold controls when pages are copied, not transaction durability.
+        db.execute("PRAGMA wal_autocheckpoint=1024")
         if resume:
             if db.execute("SELECT signature FROM run").fetchmany(2) != [(signature,)]:
                 raise ValueError("Inputs, build, device, search settings or layout differ from checkpoint")
@@ -288,37 +290,53 @@ class Results:
         while self.pending:
             self._wait()
 
-    def _chunks(self, group):
+    def _chunks(self, group, *, lane=None):
         """Use the same round-robin writer assignment on save and replay."""
+        first = self.lane if lane is None else lane
         for start in range(0, len(group), self.chunk):
-            lane = (self.lane + start // self.chunk) % len(self.parts)
-            yield lane, group[start:start + self.chunk]
+            yield (first + start // self.chunk) % len(self.parts), group[start:start + self.chunk]
 
     def _path(self, lane, index):
         return self.prefixes[lane] + self.names[index]
 
     def save(self, group, docked):
-        """Validate and commit the entire return before queueing any file writes."""
-        if not 1 <= len(group) <= self.args.batch:
-            raise ValueError("Invalid checkpoint group size")
-        entries, blocks = [], []
+        """Synchronously checkpoint a single return."""
+        self.save_many([(group, docked)])
+
+    def save_many(self, returns):
+        """Commit several returns in order with one durable WAL flush.
+
+        Keep each return in its own row so recovery uses the same round-robin
+        assignment even if interrupted after commit and before publication.
+        No output or progress is visible until the entire transaction succeeds.
+        """
+        if not 1 <= len(returns) <= 4:
+            raise ValueError("Invalid number of checkpoint groups")
+        entries, blocks, rows = [], [], []
         seen = set()
-        for lane, items in self._chunks(list(zip(group, docked, strict=True))):
-            block = []
-            for (ligand, source, planned), result in items:
-                index = self.pos.get(source)
-                if (index is None or self.jobs[index][1] != planned or result.ligand is not ligand
-                        or source in seen or source in self.records):
-                    raise ValueError(f"Unexpected or duplicate result: {source}")
-                seen.add(source)
-                path = self._path(lane, index)
-                digest, pose = self.form.encode_result(result, source, path)
-                entries.append((index, source, path, float(result.poses[0].affinity), digest, pose))
-                block.append((path, pose))
-            blocks.append((lane, block))
+        for group, docked in returns:
+            if not 1 <= len(group) <= self.args.batch:
+                raise ValueError("Invalid checkpoint group size")
+            start = len(entries)
+            pairs = list(zip(group, docked, strict=True))
+            next_lane = (self.lane + len(blocks)) % len(self.parts)
+            for lane, items in self._chunks(pairs, lane=next_lane):
+                block = []
+                for (ligand, source, planned), result in items:
+                    index = self.pos.get(source)
+                    if (index is None or self.jobs[index][1] != planned or result.ligand is not ligand
+                            or source in seen or source in self.records):
+                        raise ValueError(f"Unexpected or duplicate result: {source}")
+                    seen.add(source)
+                    path = self._path(lane, index)
+                    digest, pose = self.form.encode_result(result, source, path)
+                    entries.append((index, source, path, float(result.poses[0].affinity), digest, pose))
+                    block.append((path, pose))
+                blocks.append((lane, block))
+            rows.append(pack(entries[start:]))
         try:
             with self.db:
-                self.db.execute("INSERT INTO blocks VALUES (?, ?, ?)", pack(entries))
+                self.db.executemany("INSERT INTO blocks VALUES (?, ?, ?)", rows)
         except sqlite3.Error as exc:
             raise RuntimeError(f"Cannot commit results: {exc}") from exc
 

@@ -488,3 +488,81 @@ def test_validate_before_empty_repair(screen, conflict):
             pytest.fail("Accepted conflicting files")
     assert first.read_bytes() == b""
     assert not list((args.out_dir / ".shoal").glob("empty-*"))
+
+
+def test_group_commit_keeps_rows_and_writer_rotation(screen):
+    """A restart can rebuild several separately indexed returns from one commit."""
+    args, jobs = screen
+    with _run(args, jobs) as run:
+        statements = []
+        run.db.set_trace_callback(statements.append)
+        assert run.db.execute("PRAGMA synchronous").fetchone() == (2,)
+        run.save_many([_batch(jobs[:1]), _batch(jobs[1:])])
+        assert statements.count("COMMIT") == 1
+        assert run.db.execute("SELECT n FROM blocks ORDER BY rowid").fetchall() == [(1,), (2,)]
+        assert run.lane == 2
+        run._drain()
+        first, second = [Path(run.records[job[0]][0]) for job in jobs[:2]]
+        assert first.parent.name == "part-00" and second.parent.name == "part-01"
+        contents = first.read_bytes(), second.read_bytes()
+        first.unlink()
+        second.unlink()
+
+    args.resume = True
+    with _run(args, jobs) as recovered:
+        assert recovered.lane == 2
+        recovered.finish()
+    assert (first.read_bytes(), second.read_bytes()) == contents
+
+
+def test_group_commit_rolls_back_all_rows(screen):
+    """Even a failure on the second insert must not acknowledge the first."""
+    args, jobs = screen
+    with _run(args, jobs) as run:
+        run.db.execute("CREATE TRIGGER stop BEFORE INSERT ON blocks WHEN NEW.n = 2 "
+                       "BEGIN SELECT RAISE(ABORT, 'simulated I/O fault'); END")
+        with pytest.raises(RuntimeError, match="Cannot commit"):
+            run.save_many([_batch(jobs[:1]), _batch(jobs[1:])])
+        assert run.db.execute("SELECT COUNT(*) FROM blocks").fetchone() == (0,)
+        assert not run.records and run.lane == 0 and not run.pending
+        assert not list(args.out_dir.glob("part-*/*.pdbqt"))
+
+
+def test_group_commit_duplicate_input_before_write(screen):
+    """Reject repeated input indices across distinct returns in the same transaction."""
+    args, jobs = screen
+    with _run(args, jobs) as run:
+        with pytest.raises(ValueError, match="duplicate"):
+            run.save_many([_batch(jobs[:2]), _batch(jobs[1:])])
+        assert not run.records and run.lane == 0 and not run.pending
+        assert run.db.execute("SELECT COUNT(*) FROM blocks").fetchone() == (0,)
+
+
+def test_ready_queue_commits_without_wait_and_drains_in_order():
+    """An isolated return starts saving before a second arrives. Backlog shares a commit."""
+    from concurrent.futures import ThreadPoolExecutor
+    from queue import Queue
+    from threading import Event
+    from shoal._stream_cli import _save_ready
+
+    waiting, release = Event(), Event()
+    queue, writes = Queue(), []
+
+    def save_many(items):
+        writes.append(items)
+        if len(writes) == 1:
+            waiting.set()
+            assert release.wait(5)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(_save_ready, queue, SimpleNamespace(save_many=save_many))
+        queue.put(1)
+        try:
+            assert waiting.wait(5)
+            for item in range(2, 8):
+                queue.put(item)
+        finally:
+            queue.put(None)
+            release.set()
+        writer.result(timeout=5)
+    assert writes == [[1], [2, 3, 4, 5], [6, 7]]
