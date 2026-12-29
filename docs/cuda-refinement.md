@@ -2,9 +2,7 @@
 
 ## Standard streamed search
 
-The standard CLI uses this path when you enable streams and omit
-`--throughput`. Selecting a stream count does not change the search.
-The [checkpointed search](throughput.md) is a separate opt-in mode.
+Use `--standard --warp-reduce` with a positive `--streams` count to keep the standard search. Omitting `--throughput` still allows [automatic throughput selection](throughput.md#prepare-a-full-screen).
 
 For a rigid Vina library, one CUDA process can keep several batches in flight. The command below uses a fixed search with 512 starting poses, 60 updates per grid pass, three reseeding rounds, 48 finalists and 54 final updates. The CUDA kernels still evaluate every intraligand interaction at each step. They use the standard Vina weights, pose selection and final scoring rules.
 
@@ -17,19 +15,19 @@ The dedicated kernels activate for the 512/60 streamed CLI configuration on NVID
 
 ## What throughput changes
 
-`--throughput` keeps the default Vina weights and the 512/60 budget, but
+Automatic and explicit throughput keep the default Vina weights and the selected starts/steps budget. Throughput
 changes how Shoal explores and refines poses. At the same seed, the two
 searches can choose different top poses. Compare pose recovery or enrichment
 on a representative set before choosing a search for your library.
 
-- **Reseeding.** Both searches start with 512 poses. Each of three rounds
+- **Reseeding.** In each round, throughput generates `starts / 4` mutations and `starts / 16` fresh starts. At 512/60, both searches start with 512 poses. Each of three rounds
   keeps up to 48 parents and introduces 32 fresh poses. The standard search
   makes 256 perturbed copies per round. Throughput mode makes 128. For each
   copy, it samples six parents with replacement and perturbs the best-ranked
   of the six. Translation and rotation perturbations get smaller each round.
 - **Grid refinement.** In the specialized kernel for up to 32 atoms and
   eight torsions, full blocks refresh the intraligand gradient at step zero,
-  every fourth step and at the end of the 60-step pass. Intermediate updates
+  every fourth step and at the end of the grid pass. Intermediate updates
   combine the current receptor-grid gradient with the most recent
   intraligand gradient. The generic grid path still refreshes at every step.
 - **Final refinement.** The small-ligand kernel evaluates direct receptor
@@ -45,10 +43,10 @@ changes, compare results **within the same search**.
 
 ## Reproduce a comparison
 
-For a standard-search comparison, [set up CUDA](../README.md#1-set-up-cuda) for each installation and use the same prepared ligand directory, receptor, box and CUDA device. The v1.0.1 Windows and Linux x86-64 bundles include the stream helper. Replace `python -m shoal` below with `.\shoal.exe` on Windows or `./shoal` on Linux when using a bundle. Five streams is an example for testing. Run the [tuner](stream-tuning.md) to choose a stream count for your workload.
+For a standard-search comparison, [set up CUDA](../README.md#1-set-up-cuda) for each installation and use the same prepared ligand directory, receptor, box and CUDA device. The v1.1.0 Windows and Linux x86-64 bundles include the stream helper. Replace `python -m shoal` below with `.\shoal.exe` on Windows or `./shoal` on Linux when using a bundle. Five streams is an example for testing. Run the [tuner](stream-tuning.md) to choose a stream count for your workload.
 
 ```sh
-python -m shoal --backend cuda --device 0 --warp-reduce --workers 1 --streams 5 --batch 64 --starts 512 --steps 60 --num-modes 1 --seed 42 --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --out-dir poses
+python -m shoal --standard --backend cuda --device 0 --warp-reduce --workers 1 --streams 5 --batch 64 --starts 512 --steps 60 --num-modes 1 --seed 42 --receptor receptor.pdbqt --config box.txt --ligand-dir ligands --out-dir poses
 ```
 
 Warm the compilation cache once per build, then time each fresh command through process exit on an idle GPU. Use separate working directories with identical relative output paths and the same absolute inputs so the CSV path fields agree. Start each trial with a fresh output directory. Compare the full set of output filenames, every PDBQT and the score CSV outside the timer. Throughput is the number of successful ligand entries divided by elapsed seconds. Report the median of repeated runs and record the launch settings and hardware. Preparing the ligand library from SMILES is separate.

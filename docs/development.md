@@ -20,6 +20,8 @@
 
 ## How a docking run is scheduled
 
+For CUDA library screens, `cli._schedule` checks [automatic throughput eligibility](throughput.md#prepare-a-full-screen) before filling conventional defaults. `_AUTO_THROUGHPUT_BUDGETS` in `_cuda_pipeline.py` controls automatic selection for docking and tuning. `_THROUGHPUT_BUDGETS` controls explicit support. Keep `--standard` on both sides of conventional versus streamed parity tests. Verify that standard writes cannot overwrite an interrupted throughput checkpoint before `scores.csv` exists.
+
 With `--streams 1` through `--streams 20`, one CUDA process holds the receptor maps. Each stream owns its pose buffers and handles separate batches. CPU threads overlap input and output with GPU work. For standard searches, the optional [tuner](stream-tuning.md) compares stream layouts against conventional output before recommending a setting.
 
 The [throughput search](cuda-refinement.md#what-throughput-changes) explicitly changes reseeding and refinement. Keep the standard path unchanged when modifying it. The [throughput pilot](stream-tuning.md#tune-the-throughput-search) compares scores and pose bytes by ligand across streamed layouts of the same search. Test [checkpoint recovery](throughput.md#resume-after-an-interruption) separately from search accuracy.

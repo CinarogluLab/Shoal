@@ -1,6 +1,6 @@
 # Linux x86-64 CUDA streaming
 
-Using the precompiled v1.0.1 Linux bundle? Run `./shoal install-cuda` once
+Using the precompiled v1.1.0 Linux bundle? Run `./shoal install-cuda` once
 from the extracted folder, then follow the [CUDA guide](throughput.md#precompiled-bundle).
 The build and test steps below are for source installations.
 
@@ -31,10 +31,7 @@ build or CPU check. Windows keeps the same helper and MSVC `/fp:precise`.
 
 ## Choose a search
 
-The steps below validate the standard streamed search. For the opt-in
-512/60 search, use the same native build and follow the
-[checkpointed example](throughput.md#try-the-two-example-ligands) and
-[throughput pilot](stream-tuning.md#tune-the-throughput-search).
+The checks below use `--standard` for reproducibility. For an [eligible automatic screen](throughput.md#prepare-a-full-screen), use the same native build. The [checkpointed example](throughput.md#try-the-two-example-ligands) requires throughput explicitly. Run the [throughput pilot](stream-tuning.md#tune-the-throughput-search) separately to measure stream layouts.
 Keep each checkpoint on a local filesystem that supports SQLite locking
 and hard links. Compare results within the selected search.
 
@@ -46,7 +43,7 @@ Confirm the expected device appears, then check the pilot budgets first.
 ```bash
 PY="$PWD/.venv/bin/python"
 "$PY" -m shoal --backend cuda --list-devices
-"$PY" -m pytest -q -rs tests/test_stream_cli.py::test_stream_outputs_match_reference -k '256 or 1024'
+"$PY" -m pytest -q -rs tests/test_stream_cli.py::test_stream_outputs_match_reference -k '256 or 512'
 ```
 
 Require two passes and zero skips. Omit the `-k` filter to check all five
@@ -62,8 +59,8 @@ a fresh report path per run and the intended production seed.
 
 ```bash
 set -e
-for starts in 256 1024; do
-  "$PY" -m shoal autotune --tune-streams --backend cuda --warp-reduce \
+for starts in 256 512; do
+  "$PY" -m shoal autotune --standard --tune-streams --backend cuda --warp-reduce \
     --receptor "$RECEPTOR" --config "$BOX" --ligand-dir "$LIGANDS" \
     --starts "$starts" --steps 60 --rounds 3 --finalists 48 --refine-steps 54 \
     --seed 1 --num-modes 1 --sample-size 2048 \
@@ -76,7 +73,7 @@ intended settings. A null timing means that trial failed. This standard pilot us
 one worker at batch caps 16, 32 and 64 with 1–20 streams and retests the
 two fastest successful layouts twice each. See [stream tuning](stream-tuning.md) for wider worker sweeps.
 
-The standard streaming budgets are 256/60, 512/60, 1024/60, 2048/60 and 2048/120. Keep rigid default Vina, warp reduction,
+Keep rigid default Vina, warp reduction,
 one worker, one mode, default sorting and shapes, fixed refinement 3/48/54,
 a nonnegative seed, batch 2–64 and 1–20 streams. Use a separate fresh output
 directory on a local Linux filesystem for each screen. Overwrites use

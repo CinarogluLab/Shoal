@@ -13,7 +13,7 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
     int requested_steps, float rate, int direct, int pose_offset, const int *jobs,
     int launch_poses) {
 #ifdef SHOAL_GRID_PASS
-    constexpr int exact = 0, iterations = 60;
+    constexpr int exact = 0, iterations = SHOAL_GRID_STEPS;
 #else
     const int exact = direct, iterations = requested_steps;
 #endif
@@ -113,7 +113,7 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
         target_pose = warp;
     }
 #ifdef SHOAL_GRID_PASS
-    // Cache invariant rotation axes and pivots across all 60 updates.
+    // Cache invariant rotation axes and pivots across all grid updates.
     __shared__ float4 pivots[MAX_TORSIONS], units[MAX_TORSIONS];
     if (lane < torsions && warp == 0) {
         pivots[lane] = base[axes[lane].x];

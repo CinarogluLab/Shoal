@@ -24,6 +24,9 @@ from .structure import Ligand
 
 # Both search policies fit their reseeded poses in the initial population allocation.
 _STREAM_BUDGETS = ((256, 60), (512, 60), (1024, 60), (2048, 60), (2048, 120))
+# Throughput uses fixed-length refinement and a smaller, tournament-selected population.
+_THROUGHPUT_BUDGETS = ((256, 60), (512, 60), (2048, 60), (2048, 120), (8192, 120))
+_AUTO_THROUGHPUT_BUDGETS = _THROUGHPUT_BUDGETS
 _THROUGHPUT_SCALES = ((2.0, 0.75), (1.4, 0.5), (1.0, 0.4))
 _MAX_POSES = 32768  # Total across jobs in a single relaxation launch.
 _MIB = 1 << 20
@@ -42,11 +45,10 @@ def _validate(session, search, seed, cap, streams, throughput=False):
             and "-DSHOAL_WARP_REDUCE" in session._build_options):
         raise ValueError("CUDA streaming requires ranked rigid Vina with warp reduction, "
                          "sorted batches, default weights and profiling disabled")
-    if throughput and (search.starts, search.steps) != (512, 60):
-        raise ValueError("CUDA throughput search requires --starts 512 --steps 60")
+    budgets = _THROUGHPUT_BUDGETS if throughput else _STREAM_BUDGETS
     refinement = search.rounds, search.finalists, search.refine_steps
     if (search.staged is not False or refinement != (3, 48, 54)
-            or (search.starts, search.steps) not in _STREAM_BUDGETS):
+            or (search.starts, search.steps) not in budgets):
         raise ValueError("Unsupported CUDA stream search budget")
     if not isinstance(seed, (int, np.integer)) or seed < 0:
         raise ValueError("CUDA streaming requires a nonnegative integer seed")
@@ -55,19 +57,59 @@ def _validate(session, search, seed, cap, streams, throughput=False):
         raise ValueError(f"CUDA streaming requires a batch cap of 1-64 and 1-{_MAX_STREAMS} streams")
 
 
-def _memory_budget(session, search, cap, streams):
+def _allocation_size(nbytes):
+    """Device pool size class, shared by preflight and the stream allocator."""
+    return 1 << (max(1, int(nbytes)) - 1).bit_length()
+
+
+def _draw_limits(starts, throughput):
+    """Bound cached device tables by 64 MiB even at the widest torsion count."""
+    rows = sum(_offspring_counts(starts, throughput))
+    smallest = _allocation_size(rows * 8 * 8)
+    largest = _allocation_size(rows * (8 + _MAX_TORSIONS) * 8)
+    entries = min(512, 64 * _MIB // largest)
+    # Eviction recycles buffers only within their size class. The sum of
+    # all power-of-two classes from smallest through largest is geometric.
+    return entries, 2 * largest - smallest
+
+
+def _lane_bytes(search, cap, throughput):
+    """Upper bound for pooled device buffers across differently shaped batches."""
+    starts, target = search.starts, search.finalists
+    poses = cap * starts
+    width = 7 + _MAX_TORSIONS
+    stride = 2 + target + target * width
+    # One slot per array. A slot grows monotonically, leaving at most one
+    # allocation in each smaller size class until the lane is torn down.
+    state = poses * width * 4
+    heavy = cap * 131 * 4
+    slots = (
+        state, state, poses * 8, poses * _MAX_ATOMS * 16,  # Input, states, scores, coordinates.
+        cap * 10 * 4, heavy, heavy, cap * _MAX_ROW_BYTES,  # Jobs, both RMSD layouts, top poses.
+        cap * stride * 4, cap * max(2048, starts) * 4,  # Selection packet and order.
+        cap * max((384 + target) * 12, starts) * 8, cap * 8,  # Masks/run keys and headers.
+    )
+    # Six aligned geometry arrays, including at most one peer per atom pair.
+    geometry = cap * (_MAX_ATOMS * (24 + 4 * _MAX_ATOMS) + 24 * _MAX_TORSIONS + 4) + 6 * 16
+    pooled = 2 * sum(_allocation_size(size) for size in (*slots, geometry))
+    populations = sum(_allocation_size(starts * w * 4) for w in range(7, width + 1))
+    entries, classes = _draw_limits(starts, throughput)
+    # A pending child plan can retain up to cap tables after eviction.
+    draws = (entries + cap) * classes
+    # Small descriptors and the one-ligand borderline selection fallback.
+    return pooled + populations + draws + 2 * _MIB
+
+
+def _memory_budget(session, search, cap, streams, throughput=False):
     """Budget after map allocation. Allow headroom for modules and CUDA graphs."""
     api = session._api
     free, _ = api._checked(api.driver.cuMemGetInfo())
     budget = (free - max(256 * _MIB, free // 10)) // streams
-    # Full-size initial coordinates, two pose arrays and scores. Reseeding
-    # and refinement use fewer poses and reuse these slots. Check actual
-    # pool growth as well, including cached draws and size-class rounding.
-    per_pose = _MAX_ATOMS * 16 + 2 * (7 + _MAX_TORSIONS) * 4 + 8
-    required = cap * search.starts * per_pose + 16 * _MIB
+    required = _lane_bytes(search, cap, throughput)
     if budget < required:
         raise RuntimeError(f"Insufficient free CUDA memory for {streams} streams "
-                           f"({free / _MIB:.0f} MiB free). Reduce streams or batch size.")
+                           f"({free / _MIB:.0f} MiB free, {required / _MIB:.1f} MiB required "
+                           "per stream plus headroom). Reduce streams or batch size.")
     return budget
 
 
@@ -113,7 +155,7 @@ class _Stream:
     def allocate(self, nbytes):
         """Reuse the backend's power-of-two size classes within a hard lane limit."""
         self.activate()
-        size = 1 << (max(1, int(nbytes)) - 1).bit_length()
+        size = _allocation_size(nbytes)
         available = self.free.setdefault(size, [])
         if available:
             return available.pop(), size
@@ -168,14 +210,14 @@ def stream_jobs(session, batches, search, seed, cap, streams, throughput=False):
 
     Results correspond to the original items within a group. The caller
     requests one mode per ligand and must keep the session alive and idle.
-    At 512 starts and 60 steps, throughput=True opts into a different search
+    At a supported fixed budget, throughput=True selects a different search
     with fewer offspring and less frequent force evaluations for small ligands.
     Close the iterator on early exit to release private GPU resources promptly.
     """
     _validate(session, search, seed, cap, streams, throughput=throughput)
     session.prepare_maps()
     session.context.synchronize()
-    budget = _memory_budget(session, search, cap, streams)
+    budget = _memory_budget(session, search, cap, streams, throughput)
     # The largest shape needs no specialization. Smaller shapes are compiled
     # once for the pipeline, without modifying the normal session's caches.
     programs = {_SHAPES[-1]: session.program}
@@ -262,7 +304,7 @@ def _geometry(ligands):
 def _offspring_counts(starts, throughput):
     """Keep the draw table, device launch and next population sizes in agreement."""
     if throughput:
-        return 128, 32
+        return starts // 4, starts // 16
     mutations = starts // 2
     return mutations, max(mutations // 8, 1)
 
@@ -297,9 +339,10 @@ def _draw_table(rng, starts, center, size, torsions, history, throughput=False):
     return table
 
 
-def _full_grid(shape, counts, limit, exact):
+def _full_grid(shape, counts, limit, exact, *, chunked=False):
     """The block-cooperative grid kernel requires eight live poses per block."""
-    return (not exact and shape in ((32, 8), (48, 12)) and max(counts) <= limit
+    return (not exact and shape in ((32, 8), (48, 12))
+            and (max(counts) <= limit or (chunked and limit >= 8 and limit % 8 == 0))
             and all(count % 8 == 0 for count in counts))
 
 
@@ -320,7 +363,8 @@ class _Lane(DockingSession):
             self._build_options.append("-DSHOAL_THROUGHPUT")
         # Use a private source variant. The session and the largest shape
         # always take the original index lists, including on other streams.
-        if self._stream_contacts is not None and (search.starts, search.steps) == (512, 60):
+        if self._stream_contacts is not None and (throughput or (search.starts, search.steps) == (512, 60)):
+            self._build_options.append(f"-DSHOAL_GRID_STEPS={search.steps}")
             self._source = ("#define SHOAL_PACKED_CONTACTS\n#define SHOAL_CONTACT_WIDTH 4.0f\n"
                             + self._source)
         else:
@@ -423,6 +467,7 @@ class _Lane(DockingSession):
     def _children(self, packet, stride, widths, counts, histories):
         """Build parents, mutated offspring and fresh states in the input slot."""
         mutations, fresh = _offspring_counts(self.search.starts, self._throughput)
+        cache_limit, _ = _draw_limits(self.search.starts, self._throughput)
         target = self.search.finalists
         plan = []
         keep_alive = []  # A table evicted during this loop may still be in the plan.
@@ -432,7 +477,7 @@ class _Lane(DockingSession):
             histories[i] += (count,)
             key = width - 7, histories[i]
             if key not in self.draws:
-                if len(self.draws) >= 512:
+                if len(self.draws) >= cache_limit:
                     self.draws.pop(next(iter(self.draws)))
                 self.draws[key] = self._read_buffer(self._draw(*key))
             table = self.draws[key]
@@ -473,7 +518,11 @@ class _Lane(DockingSession):
         tiles = self._tile_offsets, self._tile_atoms, self._tiles
         if self._stream_contacts is not None and shape != _SHAPES[-1]:
             tiles = self._stream_contacts
-            if _full_grid(shape, counts, limit, exact):
+            # Launch splits must leave all eight warps active in a grid block.
+            # A ligand that ends early leaves only whole blocks inactive.
+            if self._throughput:
+                limit -= limit % 8
+            if _full_grid(shape, counts, limit, exact, chunked=self._throughput):
                 # Bind on this lane only. Kernel argument packs are mutable.
                 relax = self._grid_kernels.get(shape)
                 if relax is None:
@@ -513,12 +562,24 @@ class _Lane(DockingSession):
             return self.graphs[key]
 
         rank, pair, pick, gather, header = self.selection
+        if population > 2048:
+            # Resolve the lane's kernel handles before entering capture.
+            rank_runs = self.program.rank_resident_runs
+            merge_runs = self.program.merge_resident_runs
         target = self.search.finalists
         stride32, target32 = np.int32(stride), np.int32(target)
         mode = driver.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
         check(driver.cuStreamBeginCapture(stream, mode))
         try:
-            rank(self.queue, (n * 256,), (256,), scores, metadata, order, packet, stride32)
+            if population <= 2048:
+                rank(self.queue, (n * 256,), (256,), scores, metadata, order, packet, stride32)
+            else:
+                # The merge consumes the last full keys before pair reuses masks.
+                runs = (population + 2047) // 2048
+                rank_runs(self.queue, (runs * 256, n), (256, 1), scores, metadata,
+                          masks, packet, stride32)
+                merge_runs(self.queue, (population, n), (256, 1), metadata, masks,
+                           order, packet, stride32)
             # The first window handles common cases. Subsequent windows fit
             # the 12-word conflict masks and skip ligands that already finished.
             for start in (0, *range(128, population, 384)):
@@ -563,13 +624,16 @@ class _Lane(DockingSession):
         """Read counts and status, leaving the actual parent states on the GPU."""
         jobs, metadata, states, scores, positions = batch
         n = len(jobs)
+        if not all(1 <= job[2] <= 8192 for job in jobs):
+            raise ValueError("CUDA selection requires 1-8192 poses per ligand")
+        population = (max(job[2] for job in jobs) + 31) // 32 * 32
         target = self.search.finalists
         stride = 2 + target + target * (7 + max(job[1] for job in jobs))
         packet = self._slot("packet", n * stride * 4)
-        order = self._slot("order", n * 2048 * 4)
-        masks = self._slot("masks", n * (384 + target) * 12 * 8)
+        order = self._slot("order", n * max(2048, population) * 4)
+        # One uint2 per conflict word, or one temporary ulong per pose.
+        masks = self._slot("masks", n * max((384 + target) * 12, population) * 8)
         headers = self._slot("headers", n * 8)
-        population = (max(job[2] for job in jobs) + 31) // 32 * 32
         graph = self._selection_graph(n, stride, population, metadata, states, scores, positions,
                                       order, layout, packet, masks, headers)
         self._api._checked(self._api.driver.cuGraphLaunch(graph, self.context.stream))

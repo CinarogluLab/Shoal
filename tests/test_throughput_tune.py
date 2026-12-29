@@ -99,6 +99,7 @@ def pilot(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cli, "_run_shard", unexpected_worker)
     monkeypatch.setattr(cli, "_run_workers", unexpected_worker)
+    monkeypatch.setattr("shoal._cuda_pipeline.supported_platform", lambda: True)
     monkeypatch.setattr(_stream_cli, "check_host", lambda: None)
     monkeypatch.setattr(_stream_cli, "screen", screen)
     monkeypatch.setattr(autotune, "_device", device)
@@ -203,7 +204,7 @@ def test_inconsistent_throughput_results_stop_tuning(pilot, change, capsys):
 
 
 @pytest.mark.parametrize("extra", [
-    ["--worker-counts", "1"], ["--no-tune-streams"], ["--starts", "256"], ["--steps", "61"],
+    ["--worker-counts", "1"], ["--no-tune-streams"], ["--starts", "1024"], ["--steps", "61"],
     ["--rounds", "2"], ["--finalists", "47"], ["--refine-steps", "55"], ["--staged"],
     ["--backend", "opencl"], ["--num-modes", "2"], ["--scoring", "vinardo"],
     ["--batch-sizes", "65"], ["--ligand", "extra.pdbqt"], ["--ligand-index", "index.txt"],
@@ -227,6 +228,40 @@ def test_missing_warp_or_native_host_cannot_use_workers(pilot, monkeypatch):
     monkeypatch.setattr(_stream_cli, "check_host", missing)
     assert cli.main([*args, "--warp-reduce"]) == 1
     assert not pilot.devices and not pilot.calls
+
+
+@pytest.mark.parametrize("folder", [".", ".shoal", "part-01", "part-01/nested"])
+def test_report_cannot_enter_checkpoint_before_device_discovery(pilot, folder, capsys):
+    root = pilot.report.parent / "screen"
+    journal = root / ".shoal" / "results.sqlite"
+    journal.parent.mkdir(parents=True)
+    journal.write_bytes(b"checkpoint")
+    report = root / folder / "report.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    for mode in ([], ["--standard"], ["--throughput"]):
+        args = [flag for flag in pilot.args if flag != "--throughput"]
+        assert cli.main([*args, *mode, "--report", str(report)]) == 1
+        assert "checkpoint" in capsys.readouterr().err
+        assert not pilot.devices and not pilot.calls and not report.exists()
+        assert journal.read_bytes() == b"checkpoint"
+
+
+def test_tuner_rejects_abbreviations(pilot):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["autotune", "--stream-cou", "1"])
+    assert exc.value.code == 2 and not pilot.devices
+
+
+def test_automatic_tuner_preserves_requested_stream_grid(pilot, capsys):
+    args = [flag for flag in pilot.args if flag not in ("--throughput", "--warp-reduce")]
+    assert cli.main(args) == 0
+    assert set(pilot.calls) == {(4, 2), (4, 3), (4, 4)}
+    report = json.loads(pilot.report.read_bytes())
+    assert report["search"]["throughput"] and report["search"]["warp_reduce"]
+    log = capsys.readouterr()
+    assert "Automatically selected --throughput" in log.err
+    flags = log.out.split("Recommended: ")[1]
+    assert "--throughput" in flags and "--warp-reduce" in flags and "--standard" not in flags
 
 
 @pytest.mark.parametrize("extra", [["--resume"], ["--stream-counts", "0"], ["--stream-counts", "21"]])

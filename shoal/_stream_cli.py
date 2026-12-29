@@ -1,4 +1,4 @@
-"""Bounded I/O for the opt-in CUDA library pipeline. CUDA stays on the main thread."""
+"""Bounded I/O for the streamed CUDA library pipeline. CUDA stays on the main thread."""
 
 from collections import defaultdict, deque
 import os
@@ -157,7 +157,8 @@ def _checkpointed(args, center, size, search, planned):
                     first = reader.submit(host_window, pending[:512])
                 if not getattr(args, "quiet", False):
                     cli._log(f"Docking {len(pending)} of {len(jobs)} ligand(s) with --throughput, "
-                             f"{args.streams} CUDA stream(s), batch {args.batch}, 512 starts, 60 steps")
+                             f"{args.streams} CUDA stream(s), batch {args.batch}, "
+                             f"{search.starts} starts, {search.steps} steps")
                 packed = "SHOAL_CUDA_POSES_PER_BLOCK" not in os.environ
                 session = cli._open_session(args, center, size, stream_contacts=packed)
                 session.prepare_maps()

@@ -283,7 +283,7 @@ def _stream_kernels(source):
         grid = grid.replace("int iterations, float rate, int exact,",
                             "int requested_steps, float rate, int direct,")
         grid = grid.replace("int warp = threadIdx.y;",
-                            "constexpr int exact = 0, iterations = 60;\n    int warp = threadIdx.y;")
+                            "constexpr int exact = 0, iterations = SHOAL_GRID_STEPS;\n    int warp = threadIdx.y;")
         if "int requested_steps" not in grid or "constexpr int exact" not in grid:
             raise RuntimeError("Could not specialize the CUDA grid pass")
         return source + "\n" + grid + "\n"
