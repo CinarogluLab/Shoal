@@ -16,6 +16,35 @@ EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "1iep"
 CONTROL = (1, 64, 0)
 
 
+@pytest.mark.parametrize("error", [5, 32])
+def test_windows_control_directory_lock(monkeypatch, error):
+    """Retry a transient Windows lock without repeating the timed docking trial."""
+    from unittest.mock import Mock
+
+    folder = Mock()
+    locked = PermissionError()
+    locked.winerror = error
+    folder.rename.side_effect = [locked, None]
+    monkeypatch.setattr(autotune, "sleep", lambda _: None)
+    autotune._save_control(folder, "reference")
+    assert folder.rename.call_count == 2
+
+
+@pytest.mark.parametrize("error, attempts", [(5, 6), (32, 6), (None, 1)])
+def test_control_directory_failure_stops_tuning(monkeypatch, error, attempts):
+    """Propagate a lasting lock or unrelated permission failure to the caller."""
+    from unittest.mock import Mock
+
+    folder = Mock()
+    failure = PermissionError()
+    failure.winerror = error
+    folder.rename.side_effect = failure
+    monkeypatch.setattr(autotune, "sleep", lambda _: None)
+    with pytest.raises(PermissionError):
+        autotune._save_control(folder, "reference")
+    assert folder.rename.call_count == attempts
+
+
 @pytest.fixture
 def pilot(tmp_path, monkeypatch):
     """Simulate the production dispatch contract, including a short tail and exact CSV paths."""

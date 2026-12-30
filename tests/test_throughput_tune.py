@@ -44,7 +44,7 @@ def pilot(tmp_path, monkeypatch):
         assert options.workers == 1 and options.streams > 0 and options.warp_reduce
         assert options.ligand_dir == ligands and options.num_modes == 1
         assert options.scoring == "vina" and options.seed == 42
-        assert search == cli.Search(512, 60, 3, 48, 54, staged=False)
+        assert search == cli.Search(int(args[args.index("--starts") + 1]), 60, 3, 48, 54, staged=False)
         jobs = _stream_cli._trial_jobs(options, planned)
         summary = planned[1]
         assert summary == options.out_dir / "scores.csv"
@@ -204,7 +204,7 @@ def test_inconsistent_throughput_results_stop_tuning(pilot, change, capsys):
 
 
 @pytest.mark.parametrize("extra", [
-    ["--worker-counts", "1"], ["--no-tune-streams"], ["--starts", "1024"], ["--steps", "61"],
+    ["--worker-counts", "1"], ["--no-tune-streams"], ["--starts", "1024", "--steps", "120"], ["--steps", "61"],
     ["--rounds", "2"], ["--finalists", "47"], ["--refine-steps", "55"], ["--staged"],
     ["--backend", "opencl"], ["--num-modes", "2"], ["--scoring", "vinardo"],
     ["--batch-sizes", "65"], ["--ligand", "extra.pdbqt"], ["--ligand-index", "index.txt"],
@@ -252,7 +252,10 @@ def test_tuner_rejects_abbreviations(pilot):
     assert exc.value.code == 2 and not pilot.devices
 
 
-def test_automatic_tuner_preserves_requested_stream_grid(pilot, capsys):
+@pytest.mark.parametrize("starts", [512, 1024])
+def test_automatic_tuner_preserves_requested_stream_grid(pilot, capsys, starts):
+    """Tune an eligible budget without changing the requested search size."""
+    pilot.args[pilot.args.index("--starts") + 1] = str(starts)
     args = [flag for flag in pilot.args if flag not in ("--throughput", "--warp-reduce")]
     assert cli.main(args) == 0
     assert set(pilot.calls) == {(4, 2), (4, 3), (4, 4)}
@@ -261,6 +264,7 @@ def test_automatic_tuner_preserves_requested_stream_grid(pilot, capsys):
     log = capsys.readouterr()
     assert "Automatically selected --throughput" in log.err
     flags = log.out.split("Recommended: ")[1]
+    assert f"--starts {starts} --steps 60" in flags
     assert "--throughput" in flags and "--warp-reduce" in flags and "--standard" not in flags
 
 

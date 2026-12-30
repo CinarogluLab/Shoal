@@ -73,13 +73,14 @@ def screen(tmp_path, monkeypatch):
     return run
 
 
-def test_defaults_and_standard_stream_output(screen):
-    """A standard 512/60 stream must retain the positional API and flat writer."""
+@pytest.mark.parametrize("starts", [512, 1024])
+def test_defaults_and_standard_stream_output(screen, starts):
+    """Explicit standard search retains the positional API and flat writer."""
     args = cli._parser().parse_args([])
     assert not args.throughput and not args.standard and not args.resume
     assert (args.backend, args.workers, args.batch, args.streams) == ("opencl", 7, 16, 0)
     assert (args.starts, args.steps, args.num_modes) == (2048, 60, 9)
-    assert cli.main([*screen.flags, "--standard", "--streams=1", "--quiet"]) == 0
+    assert cli.main([*screen.flags, "--starts", str(starts), "--standard", "--streams=1", "--quiet"]) == 0
     assert screen.calls[0][-1] == {}
     assert len(list(screen.out.glob("*_out.pdbqt"))) == 5
     assert not (screen.out / ".shoal").exists()
@@ -88,7 +89,7 @@ def test_defaults_and_standard_stream_output(screen):
 @pytest.mark.parametrize("bad", [
     ["--streams", "0"], ["--workers", "2"], ["--backend", "opencl"], ["--staged"],
     ["--auto-stage"], ["--no-shapes"], ["--no-sort-batches"], ["--share-receptor-maps"],
-    ["--starts", "1024"], ["--starts", "128"], ["--steps", "120"], ["--num-modes", "2"],
+    ["--starts", "1024", "--steps", "120"], ["--starts", "128"], ["--steps", "120"], ["--num-modes", "2"],
     ["--rounds", "0"], ["--finalists", "32"], ["--refine-steps", "10"], ["--seed", "-1"],
     ["--batch", "65"], ["--batch", "1"], ["--scoring", "vinardo"], ["--flex", "side.pdbqt"],
     ["--vina-weights", "1", "2", "3", "4", "5"], ["--gnina-rescore"], ["--list-devices"],
@@ -153,7 +154,7 @@ def test_search_modes_are_exclusive(tuning):
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("starts,steps", [(256, 60), (512, 60), (2048, 60), (2048, 120), (8192, 120)])
+@pytest.mark.parametrize("starts,steps", [(256, 60), (512, 60), (1024, 60), (2048, 60), (2048, 120), (8192, 120)])
 def test_manual_throughput_budgets(screen, starts, steps, capsys):
     assert cli.main([*screen.args, "--starts", str(starts), "--steps", str(steps), "--quiet"]) == 0
     assert "Using --throughput search" in capsys.readouterr().err
@@ -163,7 +164,7 @@ def test_manual_throughput_budgets(screen, starts, steps, capsys):
 
 
 @pytest.mark.parametrize("extra,batch,streams", [
-    ([], 32, 3), (["--workers=1", "--batch=16"], 16, 3), (["--batch", "4"], 4, 3),
+    ([], 32, 3), (["--starts", "1024"], 32, 3), (["--workers=1", "--batch=16"], 16, 3), (["--batch", "4"], 4, 3),
     (["--warp-reduce", "--streams=2"], 64, 2),
 ])
 def test_auto_throughput_and_resume(screen, extra, batch, streams, capsys):
@@ -238,7 +239,7 @@ def test_auto_schedule_uses_pipeline_allowlist(screen, monkeypatch, starts, step
     ["--auto-stage"], ["--scoring", "vinardo"], ["--num-modes", "9"], ["--flex", "side.pdbqt"],
     ["--rounds", "2"], ["--finalists", "32"], ["--refine-steps", "10"], ["--no-shapes"],
     ["--no-sort-batches"], ["--ligand", "other.pdbqt"], ["--ligand-index", "index.txt"],
-    ["--starts", "1024"], ["--steps", "120"], ["--backend", "opencl"], ["--batch", "1"],
+    ["--starts", "1024", "--steps", "120"], ["--steps", "120"], ["--backend", "opencl"], ["--batch", "1"],
 ])
 def test_auto_preserves_worker_intent(screen, monkeypatch, extra):
     args = [flag for flag in screen.flags if flag != "--warp-reduce"]

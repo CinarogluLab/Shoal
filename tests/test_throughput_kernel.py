@@ -14,7 +14,7 @@ from shoal.engine import Search, _mutate, _random_states
 def test_supported_automatic_search_budgets():
     """Keep the documented automatic budgets in sync with the release validation."""
     assert set(pipeline._AUTO_THROUGHPUT_BUDGETS) == {
-        (256, 60), (512, 60), (2048, 60), (2048, 120), (8192, 120)
+        (256, 60), (512, 60), (1024, 60), (2048, 60), (2048, 120), (8192, 120)
     }
 
 
@@ -30,17 +30,22 @@ def _session():
 
 @pytest.mark.parametrize("starts,steps", pipeline._STREAM_BUDGETS)
 def test_throughput_budget(monkeypatch, starts, steps):
-    """Only the explicit throughput mode narrows the set of supported fixed searches."""
+    """All standard fixed stream budgets also support high-throughput search."""
     monkeypatch.setattr(pipeline, "supported_platform", lambda: True)
     session = _session()
     search = Search(starts=starts, steps=steps)
     pipeline._validate(session, search, 42, 64, 1)
-    if (starts, steps) in pipeline._THROUGHPUT_BUDGETS:
-        pipeline._validate(session, search, 42, 64, 20, throughput=True)
-    else:
-        with pytest.raises(ValueError, match="search budget"):
-            next(pipeline.stream_jobs(session, [], search, 42, 64, 1, throughput=True))
-        session.prepare_maps.assert_not_called()
+    pipeline._validate(session, search, 42, 64, 20, throughput=True)
+
+
+def test_unsupported_throughput_budget(monkeypatch):
+    """The 1,024-start extension only covers 60 steps."""
+    monkeypatch.setattr(pipeline, "supported_platform", lambda: True)
+    session = _session()
+    search = Search(starts=1024, steps=120)
+    with pytest.raises(ValueError, match="search budget"):
+        next(pipeline.stream_jobs(session, [], search, 42, 64, 1, throughput=True))
+    session.prepare_maps.assert_not_called()
 
 
 @pytest.mark.parametrize("options", [{"rounds": 2}, {"finalists": 32}, {"refine_steps": 60},
@@ -55,27 +60,28 @@ def test_throughput_refinement(monkeypatch, options):
 
 @pytest.mark.parametrize("torsions", [0, 8, 32])
 @pytest.mark.parametrize("throughput", [False, True])
-def test_stream_draws(torsions, throughput):
+@pytest.mark.parametrize("starts", [512, 1024])
+def test_stream_draws(torsions, throughput, starts):
     """Check parent rank, perturbations, fresh states and RNG position after every round."""
     center, size = np.zeros(3), np.full(3, 20.0)
     stream, control = np.random.default_rng(42), np.random.default_rng(42)
     for rng in (stream, control):
-        _random_states(rng, 512, center, size, torsions)
+        _random_states(rng, starts, center, size, torsions)
     if throughput:
-        count, scales = 128, [(2.0, 0.75), (1.4, 0.5), (1.0, 0.4)]
+        count, scales = starts // 4, [(2.0, 0.75), (1.4, 0.5), (1.0, 0.4)]
     else:
-        count, scales = 256, [(1.8, 0.65), (0.9, 0.36), (1.8, 0.65)]
+        count, scales = starts // 2, [(1.8, 0.65), (0.9, 0.36), (1.8, 0.65)]
     history = ()
     for parents, (radius, angle) in zip((48, 1, 23), scales, strict=True):
         history += (parents,)
-        table = pipeline._draw_table(stream, 512, center, size, torsions, history, throughput=throughput)
+        table = pipeline._draw_table(stream, starts, center, size, torsions, history, throughput=throughput)
         ranks = control.choice(parents, size=(6 if throughput else 1, count)).min(axis=0)
         # Mutating the identity pose exposes the translation, quaternion and torsion deltas.
         deltas = np.zeros((count, 7 + torsions), np.float64)
         deltas[:, 6] = 1
         _mutate(control, deltas, radius, angle)
-        fresh = _random_states(control, 32, center, size, torsions)
-        assert table.shape == (count + 32, 8 + torsions)
+        fresh = _random_states(control, starts // 16, center, size, torsions)
+        assert table.shape == (count + starts // 16, 8 + torsions)
         np.testing.assert_array_equal(table[:count, 0], ranks)
         np.testing.assert_array_equal(table[:count, 1:], deltas)
         np.testing.assert_array_equal(table[count:, 1:], fresh)

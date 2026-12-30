@@ -25,7 +25,7 @@ from random import Random
 from shutil import rmtree
 from statistics import median
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from time import perf_counter, sleep
 
 import pyopencl as cl
 
@@ -89,6 +89,20 @@ def _trial_directory(workspace):
             rmtree(folder)
 
 
+def _save_control(folder, reference):
+    """Allow a brief Windows sharing lock to clear after closing the control files."""
+    for wait in (0.01, 0.02, 0.04, 0.08, 0.16):
+        try:
+            folder.rename(reference)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            sleep(wait)
+    # A persistent failure must stop tuning before any comparisons are made.
+    folder.rename(reference)
+
+
 def _verify_outputs(summary, jobs, setting):
     """Keep the complete control on disk and compare every measured output to it."""
     reference = summary.parent.with_name("reference")
@@ -104,7 +118,7 @@ def _verify_outputs(summary, jobs, setting):
                 if ((source, path, status, error, cnn) != (str(ligand), str(pose), "ok", "", "")
                         or not score or not isfinite(float(score)) or not pose.stat().st_size):
                     raise ValueError(f"Incomplete control output for {ligand}")
-        summary.parent.rename(reference)
+        _save_control(summary.parent, reference)
         return
     if summary.read_bytes() != (reference / summary.name).read_bytes():
         raise ValueError(f"Score CSV differs from the conventional control for {_label(*setting)}")
