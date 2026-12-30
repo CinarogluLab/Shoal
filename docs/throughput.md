@@ -4,7 +4,7 @@ An eligible [CUDA library screen](../README.md#quick-start-for-cuda-screening) s
 
 ## Set up Shoal
 
-For 1,024 starts and 60 steps, use the [source setup](../README.md#1-set-up-cuda) from this checkout. The [v1.1.1 release](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.1.1) supports the other high-throughput budgets.
+For 1,024 starts and 60 steps, use the [v1.2.0 release](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.2.0) or later. Finish screens started with an earlier version using that same version.
 Use Windows or Linux x86-64 with an NVIDIA driver compatible with CUDA 12.9.
 The examples use GPU 0. Check your device number before you start.
 
@@ -21,7 +21,7 @@ native helper. You can skip the source build.
 
 ### Build from source
 
-Use this checkout or extract the v1.1.1 source archive. In the directory containing `pyproject.toml`,
+Use this checkout or extract the v1.2.0 source archive. In the directory containing `pyproject.toml`,
 activate a Python 3.10+ virtual environment. Use MSVC x64 and the Windows SDK
 on Windows, or g++ 11 or newer and the [OpenCL loader](linux-streams.md#build-and-check-the-cpu-host)
 on Linux. The helper builds without `nvcc`.
