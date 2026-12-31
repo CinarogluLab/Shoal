@@ -32,6 +32,8 @@ def _stamp(name):
 def start(args):
     """Speculate only for a single ligand directory in a command-line invocation."""
     global pool, hint
+    if any(arg.split("=", 1)[0] == "--local-scratch" for arg in args):
+        return  # Never open shared files speculatively during local staging.
     if not (
         args.count("--ligand-dir") == 1 and "--ligand" not in args and "--ligand-index" not in args
     ):

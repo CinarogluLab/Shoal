@@ -77,7 +77,7 @@ def _prepare(session, chunk, native, outcomes):
     return prepared
 
 
-def _groups(session, jobs, reader, first, outcomes, cap):
+def _groups(session, jobs, reader, first, outcomes, cap, *, load=None):
     """Prefetch two windows and carry the tail of each shape into the next."""
     # Pack only eligible CUDA inputs together. A single unscored torsion
     # pivot or a 33rd scoring atom would otherwise demote its whole batch.
@@ -85,12 +85,13 @@ def _groups(session, jobs, reader, first, outcomes, cap):
     if compact:
         from ._cuda_pipeline import _compact_group
 
+    load = load or _read_window
     pending = deque([first])
     buckets = defaultdict(list)
     ahead = 512
     for i in range(0, len(jobs), 512):
         while len(pending) < 3 and ahead < len(jobs):
-            pending.append(reader.submit(_read_window, jobs[ahead : ahead + 512]))
+            pending.append(reader.submit(load, jobs[ahead : ahead + 512]))
             ahead += 512
         window = _prepare(session, jobs[i : i + 512], pending.popleft().result(), outcomes)
         for item in window:
@@ -203,7 +204,7 @@ def _trial_jobs(args, planned):
     return [(os.fspath(source), os.fspath(path)) for source, path in jobs]
 
 
-def _checkpointed(args, center, size, search, planned):
+def _checkpointed(args, center, size, search, planned, *, session=None, staged=None):
     """Recover the full ordered index before submitting only uncommitted ligands."""
     from ._durable import Results
 
@@ -215,26 +216,30 @@ def _checkpointed(args, center, size, search, planned):
             nonlocal first
             first = reader.submit(_prefetch.consume, sources, _read_window)
 
-        if planned is None:
+        load = _read_window if staged is None else staged.load
+        if staged is not None:
+            jobs = staged.jobs
+        elif planned is None:
             jobs, _ = _plan(args, prefetch)
         else:
             jobs = _trial_jobs(args, planned)
-        with Results(args, jobs, search, "parts", 10, 16) as results:
+        with Results(args, jobs, search, "parts", 10, 16, packed=staged) as results:
             pending = jobs
             if args.resume:
                 pending = [job for job in jobs if job[0] not in results.records]
             if pending:
                 if first is None:
-                    first = reader.submit(_read_window, pending[:512])
+                    first = reader.submit(load, pending[:512])
                 if not getattr(args, "quiet", False):
                     cli._log(f"Docking {len(pending)} of {len(jobs)} ligand(s) with --throughput, "
                              f"{args.streams} {_stream_name(args)}, batch {args.batch}, "
                              f"{search.starts} starts, {search.steps} steps")
                 packed = args.backend == "cuda" and "SHOAL_CUDA_POSES_PER_BLOCK" not in os.environ
-                session = cli._open_session(args, center, size, stream_contacts=packed)
+                if session is None:
+                    session = cli._open_session(args, center, size, stream_contacts=packed)
                 session.prepare_maps()
                 errors = {}
-                groups = _groups(session, pending, reader, first, errors, args.batch)
+                groups = _groups(session, pending, reader, first, errors, args.batch, load=load)
                 _commit_groups(session, groups, args, search, results)
                 if errors:
                     raise RuntimeError(f"Could not prepare {len(errors)} ligand(s). "

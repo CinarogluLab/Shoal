@@ -64,6 +64,12 @@ def _library():
             ct.c_int, ct.POINTER(_PATH), ptr, ct.c_int, ptr, ct.c_size_t, ptr, ptr, ptr,
         ]
         lib.read_window.restype = ct.c_int
+        if hasattr(lib, "parse_window"):
+            lib.parse_window.argtypes = [
+                ct.c_int, ct.POINTER(ct.c_char_p), ct.POINTER(ct.c_int),
+                ptr, ct.c_size_t, ptr, ptr, ptr,
+            ]
+            lib.parse_window.restype = ct.c_int
         lib.emit_top.argtypes = [_PATH, ct.c_char_p, ct.c_int, ct.c_char_p, ptr, ct.c_int]
         lib.emit_top.restype = ct.c_int
         lib.emit_many.argtypes = [
@@ -151,6 +157,27 @@ def _load(lib, chunk, stride):
                            _TAGS.ctypes.data):
         return [None] * count
 
+    return _materialize(records, text)
+
+
+def parse_buffers(buffers):
+    """Parse staged bytes with exactly the file reader's native size cutoffs."""
+    lib = _library()
+    count = len(buffers)
+    if not count or count > _WINDOW or not hasattr(lib, "parse_window"):
+        return [None] * count
+    lengths = (ct.c_int * count)(*(len(b) if len(b) < _STRIDE else 0 for b in buffers))
+    records = np.empty(count, dtype=_RECORD)
+    if not lib.parse_window(count, (ct.c_char_p * count)(*buffers), lengths, records.ctypes.data,
+                            records.itemsize, _SYMBOLS.ctypes.data, _RADII.ctypes.data,
+                            _TAGS.ctypes.data):
+        return [None] * count
+    return _materialize(records, buffers)
+
+
+def _materialize(records, text):
+    """Build ligands with the same pivots from native file or in-memory records."""
+    count = len(records)
     # Use NumPy's original float32 reduction order, including for mixed roots.
     roots = np.where(records["length"] != 0, records["root"], 0)
     xyz = records["xyz"]
@@ -178,7 +205,7 @@ def _load(lib, chunk, stride):
         obj.normalization = 1.0 + 0.05846 * obj.rotors
         offsets = row["offsets"][:n + 1]
         obj._fast_peers = row["mask"][:n], offsets, row["peers"][:int(offsets[-1])]
-        obj._raw = text[j, :length].tobytes()
+        obj._raw = text[j, :length].tobytes() if isinstance(text, np.ndarray) else text[j]
         results.append(obj)
     return results
 

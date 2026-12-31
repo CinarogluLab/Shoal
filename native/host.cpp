@@ -62,13 +62,34 @@ static int fast_read(const PathChar* name, char* buf, int limit) {
     }
     if (close(fd) != 0 || n != st.st_size) return 0;
 #endif
-    const int length = static_cast<int>(n);
+    return static_cast<int>(n);
+}
+
+// Apply the same validation and float conversion to disk and staged bytes.
+static void parse_record(const char* buf, int length, Record& row,
+                         const uint8_t* symbols, const double* radii, const int* tags) {
+    row.length = 0;
+    if (!buf || length <= 0 || length >= max_bytes) return;
     for (int i = 0; i < length; ++i) {
         const unsigned char c = buf[i];
-        if (c >= 127 || (c < 32 && c != '\n' && c != '\r' && c != '\t')) return 0;
-        if (c == '\r' && (i + 1 == length || buf[i + 1] != '\n')) return 0;
+        if (c >= 127 || (c < 32 && c != '\n' && c != '\r' && c != '\t')) return;
+        if (c == '\r' && (i + 1 == length || buf[i + 1] != '\n')) return;
     }
-    return length;
+    uint8_t kinds[max_atoms];
+    if (read_tree({buf, static_cast<size_t>(length)}, symbols, kinds, row)
+        && topology(row, kinds, radii, tags)) row.length = length;
+}
+
+// Scratch windows retain the input bytes on the caller's side for this call.
+PUBLIC int parse_window(int jobs, const char** text, const int* lengths,
+                        Record* data, size_t step, const uint8_t* symbols,
+                        const double* radii, const int* tags) noexcept {
+    if (jobs < 0 || jobs > max_jobs || step != sizeof(Record)
+        || !text || !lengths || !data || !symbols || !radii || !tags)
+        return 0;
+    for (int j = 0; j < jobs; ++j)
+        parse_record(text[j], lengths[j], data[j], symbols, radii, tags);
+    return 1;
 }
 
 // Packed scratch is owned by Python and bounded by the producer's window.
@@ -81,13 +102,8 @@ PUBLIC int read_window(int jobs, const PathChar** names, char* text, int stride,
         || step != sizeof(Record) || !names || !text || !data || !symbols || !radii || !tags)
         return 0;
     for (int j = 0; j < jobs; ++j) {
-        auto& row = data[j];
-        row.length = 0;
         auto* bytes = text + static_cast<size_t>(j) * stride;
-        const int length = fast_read(names[j], bytes, stride);
-        uint8_t kinds[max_atoms];
-        if (length && read_tree({bytes, static_cast<size_t>(length)}, symbols, kinds, row)
-            && topology(row, kinds, radii, tags)) row.length = length;
+        parse_record(bytes, fast_read(names[j], bytes, stride), data[j], symbols, radii, tags);
     }
     return 1;
 }
