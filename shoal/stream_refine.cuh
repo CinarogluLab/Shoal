@@ -46,7 +46,9 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
     float *update = best + 7 + MAX_TORSIONS;
     __shared__ float2 pose_trig[8][MAX_TORSIONS];
     float2 *trig = pose_trig[warp];
-    __shared__ float4 pose_coords[8][MAX_ATOMS], pose_grads[8][MAX_ATOMS];
+    // The transposed contact pass reads the same atom in eight poses.
+    // Offset successive rows by one float4 so these reads use distinct banks.
+    __shared__ float4 pose_coords[8][MAX_ATOMS + 1], pose_grads[8][MAX_ATOMS + 1];
     float4 *positions = pose_coords[warp], *gradients = pose_grads[warp];
     float2 best_value = float2(INFINITY);
     float2 first = float2(0), second = float2(0);
@@ -72,21 +74,21 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
     const bool full_block =
         ((blockIdx.x + 1) * 8 <= launch_poses && (blockIdx.x + 1) * 8 + pose_offset <= job[2]);
 #endif
-#if MAX_PARAMETERS > 16
-    // Twelve torsions plus six rigid-body parameters need 18 lanes.
-    // Keep one warp per pose for updates, including partial blocks.
-    int update_pose = warp, parameter = lane;
-#else
-    // Two sets of 16 lanes per warp cover all parameters of two poses.
-    int update_pose = full_block ? (warp * 2 + (lane >> 4)) : warp;
-    int parameter = full_block ? ((lane & 15)) : lane;
-    if (update_pose >= 8) {
-        update_pose = 0;
-        parameter = 32;
+    // In a full block each eight-lane group works on one parameter
+    // across the eight poses. Warp 0 translates, warp 1 rotates, and
+    // successive warps handle four torsions each. Tails stay warp-local.
+    const int group = lane >> 3;
+    const int column = warp * 4 + group;
+    const int target_pose = full_block ? (lane & 7) : warp;
+    int parameter = lane;
+    if (full_block) {
+        if (warp < 2)
+            parameter = group < 3 ? 3 * warp + group : parameters;
+        else
+            parameter = 6 + 4 * (warp - 2) + group;
     }
-#endif
-    float *updates = pose_state[update_pose] + 2 * (7 + MAX_TORSIONS);
-    const float4 *local_x = pose_coords[update_pose], *local_g = pose_grads[update_pose];
+    float *updates = pose_state[target_pose] + 2 * (7 + MAX_TORSIONS);
+    const float4 *local_x = pose_coords[target_pose], *local_g = pose_grads[target_pose];
     uint memberships = lane < atoms ? membership[lane] : 0u;
     uint effects = 0;
     for (int a = 0; a < atoms; ++a) {
@@ -98,9 +100,7 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
     // scheduling order changes. Each atom visits peers in increasing index
     // order and writes its results back into the original reduction slot.
     __shared__ uint atom_masks[4][32];
-    __shared__ float intra_energies[8][32];
-    int target_pose = lane / 4;
-    int column = warp * 4 + lane % 4;
+    __shared__ float intra_energies[8][MAX_ATOMS + 1];
     int atom = lane, type = type_self;
     uint peer_mask = peer_bits, hydrophobic_mask = hyd_mask, hbond_mask = hb_mask;
     if (full_block) {
@@ -121,8 +121,6 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
         peer_mask = atom_masks[1][column];
         hydrophobic_mask = atom_masks[2][column];
         hbond_mask = atom_masks[3][column];
-    } else {
-        target_pose = warp;
     }
 #ifdef SHOAL_GRID_PASS
     // Cache invariant rotation axes and pivots across all grid updates.
@@ -174,7 +172,6 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
 #endif
             positions[i] = float4(point, radius_self);
         }
-        __syncwarp();
         float2 energy = float2(0);
         {
             if (full_block) {
@@ -252,7 +249,6 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
         }
         if (step == iterations) break;
 
-        float3 translation = vload3(0, pose_state[update_pose]);
         float decay = (float)(iterations - step) / iterations;
         float scale = rate * (0.035f + 0.965f * decay * decay);
         // One lane per DoF projects the Cartesian energy gradients onto the
@@ -261,25 +257,33 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
         if (parameter < parameters) {
             int j = parameter;
             float grad = 0.f;
-            float3 pivot = translation;
-            float3 axis = float3(j == 0 || j == 3 ? 1.f : 0.f, j == 1 || j == 4 ? 1.f : 0.f,
-                                 j == 2 || j == 5 ? 1.f : 0.f);
-            if (j >= 6) {
-                int2 ends = axes[j - 6];
-                pivot = local_x[ends.x].xyz();
-                axis = normalize(local_x[ends.y].xyz() - pivot);
-            }
-            for (int i = 0; i < atoms; ++i) {
-                float3 g = local_g[i].xyz();
-                float3 t = cross(local_x[i].xyz() - pivot, g);
-#if MAX_TORSIONS == 12
-                if (j < 3) grad += g[j];
-                else if (j < 6) grad += t[j - 3];
-                else if (effects & (1u << i)) grad += dot(axis, t);
-#else
-                float term = dot(axis, j < 3 ? g : t);
-                if (j < 6 || (effects & (1u << i))) grad += term;
+            if (j < 6) {
+                float3 translation = vload3(0, pose_state[target_pose]);
+#if MAX_TORSIONS == 8
+                const float3 axis(j == 0 || j == 3 ? 1.f : 0.f, j == 1 || j == 4 ? 1.f : 0.f,
+                                  j == 2 || j == 5 ? 1.f : 0.f);
 #endif
+                for (int i = 0; i < atoms; ++i) {
+                    float3 g = local_g[i].xyz();
+                    if (j >= 3) g = cross(local_x[i].xyz() - translation, g);
+#if MAX_TORSIONS == 12
+                    grad += g[j < 3 ? j : j - 3];
+#else
+                    grad += dot(axis, g);
+#endif
+                }
+            } else {
+                int2 ends = axes[j - 6];
+                float3 pivot = local_x[ends.x].xyz();
+                float3 axis = normalize(local_x[ends.y].xyz() - pivot);
+                // Consume the lowest set bit first to preserve the original
+                // floating-point accumulation order, including atom 31.
+                for (uint todo = effects; todo; todo &= todo - 1) {
+                    int i = __ffs(todo) - 1;
+                    float3 g = local_g[i].xyz();
+                    float3 t = cross(local_x[i].xyz() - pivot, g);
+                    grad += dot(axis, t);
+                }
             }
             int slot = j / WIDTH;
             first[slot] = 0.85f * first[slot] + 0.15f * grad;

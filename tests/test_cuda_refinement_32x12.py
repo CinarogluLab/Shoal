@@ -1,4 +1,4 @@
-"""Check every output of the packed 32x12 CUDA refinement against 48x12."""
+"""Check packed 32-atom grid and direct refinement, including partial blocks."""
 
 from contextlib import ExitStack
 from pathlib import Path
@@ -25,7 +25,7 @@ def _chain(atoms, torsions):
 
 
 class TestPackedRefinement(TestCase):
-    def test_extended_torsions(self):
+    def test_packed_torsions(self):
         try:
             import cuda.bindings  # noqa: F401
         except ImportError:
@@ -45,7 +45,7 @@ class TestPackedRefinement(TestCase):
             with ExitStack() as resources, ExitStack() as drains:
                 stream = _Stream(session, 32 << 20, 1, resources, drains)
                 lane = _Lane(session, stream, {}, search, 42, throughput=throughput)
-                for t in range(9, 13):
+                for t in range(13):
                     ligand = _chain(32 if t % 2 == 0 else 27, t)
                     buffers, peers = lane._geometry_buffers([ligand])
                     # Aligned grid, grid with a tail, and both final refinement cases.
@@ -56,18 +56,31 @@ class TestPackedRefinement(TestCase):
     def compare_pass(self, lane, ligand, buffers, peers, count, exact):
         n, t = len(ligand.coords), len(ligand.axes)
         initial = lane._starts([7 + t], [count])
-        self.assertEqual(lane._shape_for(n, t), (32, 12))
-        outputs = []
-        for shape in [(32, 12), (48, 12)]:
-            with patch.object(lane, "_shape_for", return_value=shape):
-                batch = lane._launch([ligand], buffers, peers, initial, [count],
+        shape = (32, 8 if t <= 8 else 12)
+        self.assertEqual(lane._shape_for(n, t), shape)
+
+        def run(target, poses):
+            with patch.object(lane, "_shape_for", return_value=target):
+                batch = lane._launch([ligand], buffers, peers, initial, [poses],
                                      0.13 if exact else 0.38, exact=exact)
             arrays = []
             for buffer, width in zip(batch[2:], (7 + t, 2, n * 4), strict=True):
-                arr = np.empty((count, width), dtype=np.float32)
+                arr = np.empty((poses, width), dtype=np.float32)
                 lane._download(arr, buffer)
                 self.assertTrue(np.isfinite(arr).all())
                 arrays.append(arr)
-            outputs.append(arrays)
-        for actual, expected in zip(*outputs, strict=True):
-            np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+            return arrays
+
+        actual = run(shape, count)
+        # The 32x8 throughput schedule reuses gradients. For that schedule
+        # compare the direct pass to a warp-local tail, and the aligned
+        # grid pass to its generic implementation on the same initial states.
+        if lane._throughput and t <= 8 and exact:
+            expected = run(shape, 7)
+        elif lane._throughput and t <= 8 and count % 8 == 0:
+            with patch("shoal._cuda_pipeline._full_grid", return_value=False):
+                expected = run(shape, count)
+        else:
+            expected = run((48, 12), count)
+        for a, b in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(a[:len(b)].view(np.uint32), b.view(np.uint32))
