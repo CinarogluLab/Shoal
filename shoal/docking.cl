@@ -776,17 +776,39 @@ kernel void make_maps(
     if (valid) maps[type * dims.w + index3(point, dims.xyz)] = total;
 }
 
+#ifdef SHOAL_CELLS
+// Store the eight corners at the lower grid vertex as two aligned reads.
+// A lookup clamps the vertex to dims-2, so no boundary cell is needed.
+kernel void pack_cells(global const float *maps, global float4 *cells, int4 dims, int n) {
+    int v = get_global_id(0);
+    if (v >= n) return;
+    int dy = dims.x, dz = dims.x * dims.y;
+    int k = v % dims.w;
+    if (k % dy == dy - 1 || k % dz >= dz - dy || k >= dims.w - dz) return;
+    int u = v + dz;
+    cells[2 * v] = (float4)(maps[v], maps[v + 1], maps[v + dy], maps[v + dy + 1]);
+    cells[2 * v + 1] = (float4)(maps[u], maps[u + 1], maps[u + dy], maps[u + dy + 1]);
+}
+#endif
+
 // Interpolate the eight grid corners and return the Cartesian gradient in XYZ
 // and energy in W.
 inline float4 interpolate_map(
     int type, global const float *maps, int4 dims, int3 p, float3 f, float inverse_spacing
 ) {
     int base = type * dims.w + index3(p, dims.xyz);
+#ifdef SHOAL_CELLS
+    float4 lo = ((global const float4*)maps)[2 * base];
+    float4 hi4 = ((global const float4*)maps)[2 * base + 1];
+    float a = lo.x, b = lo.y, c = lo.z, d = lo.w;
+    float e = hi4.x, g = hi4.y, h = hi4.z, i = hi4.w;
+#else
     int dy = dims.x, dz = dims.x * dims.y;
     float a = maps[base],          b = maps[base + 1];
     float c = maps[base + dy],     d = maps[base + dy + 1];
     float e = maps[base + dz],     g = maps[base + dz + 1];
     float h = maps[base + dy + dz], i = maps[base + dy + dz + 1];
+#endif
     float ab = mix(a, b, f.x), cd = mix(c, d, f.x);
     float eg = mix(e, g, f.x), hi = mix(h, i, f.x);
     float bottom = mix(ab, cd, f.y), top = mix(eg, hi, f.y);

@@ -1,5 +1,6 @@
-// Rigid Vina only, up to 32 atoms and 8 or 12 torsions. One block owns eight
-// independent poses of one ligand. The same body is compiled for both passes.
+// Rigid Vina only, up to 32 scoring atoms and 8 or 12 torsions.
+// One block owns eight independent poses of one ligand.
+// The same body is compiled for both passes.
 // The fixed grid entry requires full blocks; the generic entry accepts tails.
 // The 32x12 ligands previously ran on 48x12, which evaluates every
 // contact and compares complete energies on every step, even in throughput
@@ -8,7 +9,7 @@
 #define SHOAL_REUSE_GRADIENT
 #endif
 #ifdef SHOAL_GRID_PASS
-extern "C" __global__ __launch_bounds__(WIDTH * 8, 5) void relax_grid(
+extern "C" __global__ __launch_bounds__(WIDTH * 8, 6) void relax_grid(
 #else
 extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
 #endif
@@ -46,22 +47,43 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
     float *update = best + 7 + MAX_TORSIONS;
     __shared__ float2 pose_trig[8][MAX_TORSIONS];
     float2 *trig = pose_trig[warp];
-    // For 9-12 torsions, eight adjacent threads read the same atom
+    // In the 12-torsion kernels, eight adjacent threads read the same atom
     // across eight poses. Pad each row by one vector to spread those
     // reads across shared memory banks. Keep compact rows for 32x8.
-    constexpr int pitch = MAX_ATOMS + (MAX_TORSIONS == 12);
+    constexpr int pitch = WIDTH + (MAX_TORSIONS == 12);
     __shared__ float4 pose_coords[8][pitch], pose_grads[8][pitch];
     float4 *positions = pose_coords[warp], *gradients = pose_grads[warp];
     float2 best_value = float2(INFINITY);
     float2 first = float2(0), second = float2(0);
     for (int j = lane; j < stride; j += WIDTH) p[j] = initial[pose * stride + j];
 
+#if MAX_ATOMS == 40
+    // Pack scoring atoms in ascending input order. Keep the original slots
+    // for the warp energy sum and the complete final coordinate transform.
+    uint low = __ballot_sync(0xffffffffu, lane < atoms && base[lane].w >= 0);
+    uint high = __ballot_sync(0xffffffffu, lane + WIDTH < atoms && base[lane + WIDTH].w >= 0);
+    const ulong active = low | ((ulong)high << WIDTH);
+    const int count = __popcll(active);
+    const uint before = (1u << lane) - 1;
+    int lower = __popc(low & before), upper = __popc(low) + __popc(high & before);
+    ulong remaining = active;
+    for (int i = 0; i < lane; ++i) remaining &= remaining - 1;
+    const int source = __ffsll(remaining) - 1;
+#else
+    const int count = atoms, source = lane;
+#endif
     // The prepared rigid Vina peer lists are unique and in ascending order.
     uint peer_bits = 0;
-    if (lane < atoms)
-        for (int k = peer_offsets[lane]; k < peer_offsets[lane + 1]; ++k)
-            peer_bits |= 1u << peers[k];
-    int type_self = lane < atoms ? (int)base[lane].w : -1;
+    if (lane < count) {
+        for (int k = peer_offsets[source]; k < peer_offsets[source + 1]; ++k) {
+            int peer = peers[k];
+#if MAX_ATOMS == 40
+            peer = __popcll(active & ((1ULL << peer) - 1));
+#endif
+            peer_bits |= 1u << peer;
+        }
+    }
+    int type_self = lane < count ? (int)base[source].w : -1;
     float radius_self = type_self >= 0 ? RADII[type_self] : 0.0f;
     uint hyd_mask = __ballot_sync(0xffffffffu, hydrophobic(type_self));
     uint d_mask = __ballot_sync(0xffffffffu, donor(type_self));
@@ -104,9 +126,9 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
 #endif
     float *updates = pose_state[update_pose] + 2 * (7 + MAX_TORSIONS);
     const float4 *local_x = pose_coords[update_pose], *local_g = pose_grads[update_pose];
-    uint memberships = lane < atoms ? membership[lane] : 0u;
+    uint memberships = lane < count ? membership[source] : 0u;
     uint effects = 0;
-    for (int a = 0; a < atoms; ++a) {
+    for (int a = 0; a < count; ++a) {
         uint word = __shfl_sync(0xffffffffu, memberships, a);
         if (word & (1u << ((parameter - 6) & 31))) effects |= (1u << a);
     }
@@ -145,7 +167,7 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
         units[lane] = unit_axes[lane];
     }
     __syncthreads();
-    float3 fixed_point = lane < atoms ? base[lane].xyz() : float3(0.f);
+    float3 fixed_point = lane < count ? base[source].xyz() : float3(0.f);
 #endif
 #ifdef SHOAL_REUSE_GRADIENT
     // The atom and target pose assigned to this lane are fixed throughout the pass.
@@ -171,7 +193,7 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
             trig[j] = float2(cosine, sine);
         }
         __syncwarp();
-        for (int i = lane; i < atoms; i += WIDTH) {
+        if (lane < count) {
 #ifdef SHOAL_GRID_PASS
             float3 point = fixed_point;
             uint mask = memberships;
@@ -183,9 +205,9 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
             }
             point = rotate(vload4(0, p + 3), point) + vload3(0, p);
 #else
-            float3 point = transform_atom(i, base, membership, axes, unit_axes, trig, p);
+            float3 point = transform_atom(source, base, membership, axes, unit_axes, trig, p);
 #endif
-            positions[i] = float4(point, radius_self);
+            positions[lane] = float4(point, radius_self);
         }
 #if MAX_TORSIONS == 8
         __syncwarp();
@@ -246,7 +268,18 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
             } else {
                 __syncwarp();
             }
+#if MAX_ATOMS == 40
+            // The wide kernel adds atom i+32 to i before the butterfly.
+            // A sum over consecutive packed lanes would change rounding.
+            if (low & (1u << lane))
+                energy = float2(gradients[lower].w, intra_energies[warp][lower]);
+            if (high & (1u << lane)) {
+                energy.x += gradients[upper].w;
+                energy.y += intra_energies[warp][upper];
+            }
+#else
             energy = float2(gradients[lane].w, intra_energies[warp][lane]);
+#endif
         }
 #ifdef SHOAL_REUSE_GRADIENT
         // Only a complete energy can replace the saved best state.
@@ -285,7 +318,7 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
                 pivot = local_x[ends.x].xyz();
                 axis = normalize(local_x[ends.y].xyz() - pivot);
             }
-            for (int i = 0; i < atoms; ++i) {
+            for (int i = 0; i < count; ++i) {
                 float3 g = local_g[i].xyz();
                 float3 t = cross(local_x[i].xyz() - pivot, g);
                 float term = dot(axis, j < 3 ? g : t);
@@ -293,13 +326,17 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
             }
 #else
             if (j < 6) {
-                for (int i = 0; i < atoms; ++i) {
+                for (int i = 0; i < count; ++i) {
                     float3 g = local_g[i].xyz();
                     if (j >= 3) g = cross(local_x[i].xyz() - translation, g);
                     grad += g[j < 3 ? j : j - 3];
                 }
             } else {
                 int2 ends = axes[j - 6];
+#if MAX_ATOMS == 40
+                ends.x = __popcll(active & ((1ULL << ends.x) - 1));
+                ends.y = __popcll(active & ((1ULL << ends.y) - 1));
+#endif
                 float3 pivot = local_x[ends.x].xyz();
                 float3 axis = normalize(local_x[ends.y].xyz() - pivot);
                 // Consume the lowest set bit first to preserve the original

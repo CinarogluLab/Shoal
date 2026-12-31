@@ -268,7 +268,7 @@ def _pack_pose_warps(source, warps):
 
 def _stream_kernels(source):
     """Specialize only rigid, packed, eight-warp batches. Keep the single-pose kernel."""
-    if "#define MAX_ATOMS 32\n" in source:
+    if "#define MAX_ATOMS 32\n" in source or "#define MAX_ATOMS 40\n" in source:
         body = Path(__file__).with_name("stream_refine.cuh").read_text(encoding="utf-8")
         start = source.index('extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(')
         end = source.index("\n}", start) + 2
@@ -411,6 +411,7 @@ class Kernel:
         if self.arguments is None:
             count = len(args) + (self.warps > 1)
             self.arguments = (ctypes.c_uint64 * (2 * count))()
+            self._argument_bytes = memoryview(self.arguments).cast("B")
             base = ctypes.addressof(self.arguments)
             self.addresses = (ctypes.c_void_p * count)(
                 *(base + 16 * i for i in range(count)))
@@ -421,7 +422,11 @@ class Kernel:
                 self.arguments[2 * i] = 0
             else:
                 raw = arg.tobytes()
-                ctypes.memmove(self.addresses[i], raw, len(raw))
+                # Each address points to one fixed 16-byte CUDA argument.
+                # Copy small scalars in place without a ctypes call per slot.
+                if len(raw) > 16:
+                    raise ValueError("CUDA kernel argument exceeds its 16-byte slot")
+                self._argument_bytes[16 * i:16 * i + len(raw)] = raw
         if self.warps > 1:
             self.arguments[2 * len(args)] = poses
         queue.context.activate()

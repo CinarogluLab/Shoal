@@ -51,6 +51,8 @@ def test_unpacked_shape_fallback():
         ((32, 12), [512, 336], 512, False, True),
         ((32, 12), [512, 335], 512, False, False),
         ((32, 12), [48], 512, True, False),
+        ((40, 12), [512, 336], 512, False, True),
+        ((40, 12), [512, 335], 512, False, False),
         ((48, 12), [512], 512, False, True),
         ((64, 16), [512], 512, False, False),
         ((32, 8), [512, 335], 512, False, False),
@@ -181,3 +183,19 @@ def test_directory_planner(tmp_path):
     args.out_dir = source
     with pytest.raises(ValueError, match="separate"):
         _stream_cli._plan(args, lambda paths: None)
+
+
+def test_compact_atom_limits_and_pivots():
+    """Fall back for a whole group if even one ligand cannot be packed."""
+    from shoal._cuda_pipeline import _compact_group
+
+    def ligand(n, count, pivot):
+        types = np.full(n, -1, dtype=np.int32)
+        types[-count:] = 0
+        return SimpleNamespace(coords=range(n), types=types, axes=np.array([[pivot, n - 1]]))
+
+    valid = ligand(40, 32, 8)
+    assert _compact_group([valid, ligand(33, 31, 2)])
+    assert not _compact_group([valid, ligand(40, 33, 8)])
+    assert not _compact_group([valid, ligand(41, 32, 10)])
+    assert not _compact_group([valid, ligand(40, 32, 7)])
