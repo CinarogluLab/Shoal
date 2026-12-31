@@ -93,7 +93,7 @@ def test_stream_defaults_are_local(monkeypatch):
 
 
 @pytest.mark.parametrize("invalid", [
-    ["--workers", "2"], ["--staged"], ["--backend", "opencl"], ["--num-modes", "9"],
+    ["--workers", "2"], ["--staged"], ["--num-modes", "9"],
     ["--batch", "65"], ["--steps", "5"], ["--auto-stage"], ["--no-sort-batches"],
     ["--share-receptor-maps"], ["--flex", "sidechains.pdbqt"],
 ])

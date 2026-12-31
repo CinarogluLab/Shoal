@@ -151,11 +151,12 @@ def _parser(*, tuning=False):
                            "rigid CUDA Vina directory screens with --num-modes 1 can automatically "
                            "use a different, checkpointed throughput search.")
     mode.add_argument("--throughput", action="store_true",
-                      help="require throughput search at a supported fixed budget with --backend cuda "
-                           "--warp-reduce --num-modes 1 --ligand-dir. "
-                           + ("Tune only positive CUDA stream counts." if tuning else
-                              "Requires positive --streams and a fresh --out-dir or --resume. "
-                              "Writes individual poses and scores.csv."))
+                      help="require throughput search at a supported fixed budget with --num-modes 1 "
+                           "and --ligand-dir. "
+                           + ("Tune only positive CUDA stream counts with --backend cuda --warp-reduce."
+                              if tuning else
+                              "Use --backend opencl or --backend cuda --warp-reduce, positive --streams "
+                              "and a fresh --out-dir or --resume. Writes individual poses and scores.csv."))
     defaults = Search()
     search.add_argument("--starts", type=int, default=defaults.starts,
                         help="initial poses per ligand (default: %(default)s)")
@@ -184,9 +185,10 @@ def _parser(*, tuning=False):
     if not tuning:
         gpu.add_argument("--list-devices", action="store_true", help="list GPUs for the selected backend and exit")
         gpu.add_argument("--streams", type=int, metavar="N", choices=range(_MAX_STREAMS + 1), default=0,
-                         help=f"CUDA batch streams in one process (1–{_MAX_STREAMS}, Windows or Linux x86-64 native build, "
-                              "fixed rigid top-1 Vina). Explicit 0 uses conventional workers. "
-                              "Automatic throughput uses up to 3 streams and batch 32 by default.")
+                         help=f"OpenCL queues or CUDA streams in one process (1–{_MAX_STREAMS}, "
+                              "fixed rigid top-1 Vina). OpenCL defaults to standard search. CUDA "
+                              "requires the Windows or Linux x86-64 native build and --warp-reduce. "
+                              "Explicit 0 uses conventional workers.")
         gpu.add_argument("--batch", type=int, default=16, help="ligands per worker's GPU batch (default: %(default)s)")
         gpu.add_argument("--workers", type=int, default=7,
                          help="maximum concurrent processes on the selected GPU (default: %(default)s)")
@@ -592,7 +594,7 @@ def _dispatch(args, center, size, shards, search, candidate_modes, gnina, summar
 
         _stream_requirements(args)
         if len(shards) != 1 or candidate_modes != 1 or gnina is not None:
-            raise ValueError("CUDA streaming requires one shard, one mode and no rescoring")
+            raise ValueError("Streaming requires one shard, one mode and no rescoring")
         return screen(args, center, size, search, planned=(shards[0], summary))
     temporary = TemporaryDirectory(prefix="shoal-scores-") if summary is not None else nullcontext(None)
     with temporary as folder:
@@ -609,7 +611,7 @@ def _dispatch(args, center, size, shards, search, candidate_modes, gnina, summar
 
 
 def _stream_requirements(args):
-    """Validate the selected search against its own supported CUDA budgets."""
+    """Validate the shared search budgets and backend-specific requirements."""
     from . import _cuda_pipeline as pipeline
 
     throughput = getattr(args, "throughput", False)
@@ -620,8 +622,10 @@ def _stream_requirements(args):
     if (args.starts, args.steps) not in budgets:
         choices = ", ".join(f"{starts}/{steps}" for starts, steps in budgets)
         raise ValueError(f"{flag} requires fixed refinement at one of {choices} (starts/steps)")
-    if args.backend != "cuda" or args.workers != 1 or not args.warp_reduce:
-        raise ValueError("--streams requires --backend cuda --workers 1 --warp-reduce")
+    if args.workers != 1:
+        raise ValueError("--streams requires --workers 1")
+    if args.backend == "cuda" and not args.warp_reduce:
+        raise ValueError("CUDA --streams requires --warp-reduce")
     if (args.scoring != "vina" or args.vina_weights or args.flex or args.maps or args.gnina_rescore
             or args.num_modes != 1 or args.share_receptor_maps is True):
         raise ValueError("--streams requires rigid default Vina scoring and --num-modes 1")
@@ -631,11 +635,12 @@ def _stream_requirements(args):
                          "--refine-steps 54, default shapes and batch sorting")
     if not 2 <= args.batch <= 64 or args.seed < 0:
         raise ValueError("--streams needs a batch cap between 2 and 64 and a nonnegative seed")
-    from ._stream_cli import check_host
+    if args.backend == "cuda":
+        from ._stream_cli import check_host
 
-    if not pipeline.supported_platform():
-        raise ValueError("--streams requires Windows or Linux x86-64")
-    check_host()
+        if not pipeline.supported_platform():
+            raise ValueError("CUDA --streams requires Windows or Linux x86-64")
+        check_host()
 
 
 def _throughput_options(args, tuning):
@@ -644,7 +649,7 @@ def _throughput_options(args, tuning):
         if getattr(args, "resume", False):
             raise ValueError("--resume requires an eligible automatic or explicit --throughput screen")
         return
-    if "SHOAL_CUDA_POSES_PER_BLOCK" in os.environ:
+    if args.backend == "cuda" and "SHOAL_CUDA_POSES_PER_BLOCK" in os.environ:
         raise ValueError("Unset SHOAL_CUDA_POSES_PER_BLOCK before using --throughput")
     if getattr(args, "list_devices", False):
         raise ValueError("--list-devices cannot run a --throughput screen")

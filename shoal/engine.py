@@ -90,6 +90,10 @@ def _batch_source(source):
     membership += job[6];
 #endif
     if (pose >= job[2]) return;
+#ifdef SHOAL_CL_THROUGHPUT
+    int pose_count = job[2];
+#define SHOAL_CL_BATCH
+#endif
     int atoms = job[0], torsions = job[1];
     initial += job[3];
     states += job[3];

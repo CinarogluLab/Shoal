@@ -12,6 +12,11 @@
 #if defined(SHOAL_CL_RIGID) && MAX_ATOMS == 48
 #define SHOAL_CL_PROJECTION
 #endif
+// Only the 32-atom, eight-torsion throughput specialization reuses
+// intramolecular gradients. Its one-atom lanes retain a private vector.
+#if defined(SHOAL_CL_THROUGHPUT) && MAX_ATOMS == WIDTH && MAX_TORSIONS == 8
+#define SHOAL_CL_REUSE
+#endif
 #ifdef SHOAL_LIN_F9
 #define CUTOFF2 144.0f
 #else
@@ -1350,7 +1355,22 @@ kernel void relax(
         acceptor_types |= (ulong)__ballot_sync(0xffffffffu, acceptor(type)) << j;
     }
 #endif
+#ifdef SHOAL_CL_REUSE
+#ifndef SHOAL_CL_BATCH
+    int pose_count = get_num_groups(0);
+#endif
+    float3 prior = (float3)(0);
+#endif
     for (int step = 0; step <= iterations; ++step) {
+#ifdef SHOAL_CL_REUSE
+        // Follow CUDA's schedule for this ligand, independent of its batch
+        // neighbors. A short grid population always evaluates every step.
+        const int refresh = exact
+            ? (step % 6 == 0 || step >= iterations - 4)
+            : (pose_count % 8 != 0 || step % 4 == 0 || step == iterations);
+#else
+        const int refresh = 1;
+#endif
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int j = lane; j < torsions; j += WIDTH) {
             float cosine;
@@ -1415,7 +1435,7 @@ kernel void relax(
                 grad = ad4_map_gradient(point.xyz, type, charges[i], maps, dims,
                                         origin, inverse_spacing, exact);
 #else
-                if (exact)
+                if (exact && refresh)
                     grad = receptor_gradient(point.xyz, type, receptor, tile_offsets, tile_atoms,
                                              origin, inverse_spacing, dims, tiles
 #ifdef SHOAL_DKOES_SCORING
@@ -1441,6 +1461,10 @@ kernel void relax(
                 }
 #endif
                 float intra = 0.0f;
+#ifdef SHOAL_CL_REUSE
+                float3 original = grad.xyz;
+                if (refresh)
+#endif
 #ifdef SHOAL_PAIR_MASKS
                 for (uint todo = peer_bits; todo; todo &= todo - 1) {
                     int peer = __ffs(todo) - 1;
@@ -1488,6 +1512,10 @@ kernel void relax(
                         grad.xyz += delta * (value.y / r);
                     }
                 }
+#ifdef SHOAL_CL_REUSE
+                if (refresh) prior = grad.xyz - original;
+                else grad.xyz += prior;
+#endif
 #ifdef SHOAL_CL_PROJECTION
                 intra_energy[i] = 0.5f * intra;
 #else
@@ -1527,21 +1555,39 @@ kernel void relax(
         }
 #endif
 #ifdef SHOAL_WARP_REDUCE
-        float2 value = (float2)(warp_sum(energy.x), warp_sum(energy.y));
-        int improved = value.x + value.y < best_value.x + best_value.y;
-        if (improved) best_value = value;
-#else
-        partial[lane] = energy;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lane == 0) {
-            float2 value = (float2)(0);
-            for (int i = 0; i < WIDTH; ++i) value += partial[i];
+        int improved;
+#endif
+        // A partial gradient update cannot replace the best complete score.
+        if (refresh) {
+#ifdef SHOAL_WARP_REDUCE
+            float2 value = (float2)(warp_sum(energy.x), warp_sum(energy.y));
             improved = value.x + value.y < best_value.x + best_value.y;
             if (improved) best_value = value;
-        }
+#else
+            partial[lane] = energy;
+            barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef SHOAL_CL_THROUGHPUT
+            // The lower half of each CUDA butterfly stage suffices for
+            // lane zero. All work-items take the same barriers on OpenCL.
+            for (int offset = WIDTH / 2; offset; offset >>= 1) {
+                if (lane < offset) partial[lane] += partial[lane + offset];
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
 #endif
+            if (lane == 0) {
+#ifdef SHOAL_CL_THROUGHPUT
+                float2 value = partial[0];
+#else
+                float2 value = (float2)(0);
+                for (int i = 0; i < WIDTH; ++i) value += partial[i];
+#endif
+                improved = value.x + value.y < best_value.x + best_value.y;
+                if (improved) best_value = value;
+            }
+#endif
+        }
         barrier(CLK_LOCAL_MEM_FENCE);
-        if (improved) {
+        if (refresh && improved) {
             for (int j = lane; j < stride; j += WIDTH) best[j] = p[j];
         }
         if (step == iterations) break;

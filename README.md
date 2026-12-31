@@ -2,7 +2,7 @@
 
 Shoal docks prepared small molecules into protein binding sites on a GPU. It supports single-ligand docking, library screening, and flexible receptor side chains. The default scoring function is Vina. Shoal uses OpenCL by default and supports [experimental CUDA docking](#experimental-cuda-backend) on NVIDIA GPUs.
 
-[First docking job](#run-your-first-docking-job) · [Screen a library](#screen-a-ligand-library) · [Save the top poses](#save-the-top-poses) · [Maximize GPU throughput](#maximize-gpu-throughput) · [Resume a CUDA screen](#checkpoint-a-cuda-screen) · [Scoring functions](#choose-a-scoring-function) · [Flexible docking](#dock-with-flexible-receptor-side-chains)
+[First docking job](#run-your-first-docking-job) · [Screen a library](#screen-a-ligand-library) · [OpenCL queues](#screen-with-opencl-queues) · [Save the top poses](#save-the-top-poses) · [Maximize GPU throughput](#maximize-gpu-throughput) · [Resume a CUDA screen](#checkpoint-a-cuda-screen) · [Scoring functions](#choose-a-scoring-function) · [Flexible docking](#dock-with-flexible-receptor-side-chains)
 
 ## Quick start for CUDA screening
 
@@ -10,7 +10,7 @@ Shoal docks prepared small molecules into protein binding sites on a GPU. It sup
 
 [Install the bundle or set up the source version](#1-set-up-cuda) on Windows or Linux x86-64. For a precompiled bundle, replace `shoal` with `.\shoal.exe` in Windows PowerShell or `./shoal` on Linux. From source, use `shoal` or `python -m shoal`. New to docking? [Try one bundled ligand first](#run-your-first-docking-job).
 
-**Fast CUDA screening.** The library examples use the high-throughput search for one pose per ligand. You do not need a speed flag for an eligible command. The single-ligand, OpenCL, flexible-receptor and multi-pose examples use standard search.
+**Fast CUDA screening.** The library examples use the high-throughput search for one pose per ligand. You do not need a speed flag for an eligible command. Single-ligand, flexible-receptor and multi-pose jobs use standard search. OpenCL keeps standard search by default and supports [explicit throughput runs](#screen-with-opencl-queues).
 
 Put one prepared ligand PDBQT per file in a flat `ligands/` directory. Keep the rigid receptor outside it. Choose a new output directory that does not yet exist.
 
@@ -134,7 +134,33 @@ For your library, replace `--ligand examples/1iep/ligand.pdbqt examples/p69.pdbq
 
 - Each successful ligand gets **one PDBQT file**. Open that file to see the ranked poses in separate `MODEL` blocks. The score for each pose appears in its `REMARK VINA RESULT` line. The CSV reports only the best score per ligand.
 - The default maximum is 9. Choose a value from 1 through `--finalists` (48 by default). Similar poses are clustered, so fewer than X distinct poses may be available.
-- Throughput mode and CUDA streams support **one output pose**. To save several poses, use standard mode and omit `--throughput`, `--streams` and `--resume`. Changing the search can change rank one.
+- Throughput mode, CUDA streams and OpenCL queues support **one output pose**. To save several poses, use standard mode and omit `--throughput`, `--streams` and `--resume`. Changing the search can change rank one.
+
+## Screen with OpenCL queues
+
+Use the source version of Shoal on a GPU that supports OpenCL 1.2 and workgroups of 256 threads. You can run multiple command queues in one process on Apple silicon and NVIDIA GPUs. All queues share receptor maps. Each queue has separate pose buffers. The optional native input helper is used when available.
+
+**Preserve the standard search.** For a rigid Vina screen with one output pose, start with four queues and batches of 64. Use the same GPU, seed, inputs, search settings and energy reduction as the original run.
+
+```sh
+python -m shoal --backend opencl --standard --device 0 --workers 1 --streams 4 --batch 64 \
+  --receptor receptor.pdbqt --config box.txt --ligand-dir ligands \
+  --starts 512 --steps 60 --num-modes 1 --seed 42 --out-dir opencl-standard
+```
+
+**Use CUDA's throughput search on OpenCL.** The following command selects parents by tournament, samples fewer children and reuses gradients in the smallest kernel. It can change the best pose and score. Floating-point arithmetic can also differ across backends, even on the same GPU.
+
+```sh
+python -m shoal --backend opencl --throughput --device 0 --workers 1 --streams 4 --batch 64 \
+  --receptor receptor.pdbqt --config box.txt --ligand-dir ligands \
+  --starts 512 --steps 60 --num-modes 1 --seed 42 --out-dir opencl-throughput
+```
+
+The throughput command writes recovery records in the output directory. Append `--resume` to the same command to continue an interrupted run. Keep the inputs, device, driver, build and search settings fixed. On completion, use `scores.csv` and its `pose_path` column to locate each result.
+
+Both examples use the default rigid Vina weights, three reseeding rounds and 48 finalists with 54 refinement steps. Both accept 1–20 queues, batches of 2–64 ligands and the 256/60, 512/60, 1024/60, 2048/60 and 2048/120 starts/steps combinations. Throughput also supports 128/60 and 8192/120. Omit `--streams` to use conventional OpenCL workers. To compare queue counts, time the same sample in fresh output folders. The stream autotuner is specific to CUDA.
+
+The queues keep candidate coordinates, ranking, RMSD filtering, and final pose selection on the GPU. The GPU uses the same seeded NumPy draw tables as CUDA. Where the device lacks the OpenCL binary64 extension, Shoal applies the mutations to the selected parents on the host to preserve rounding. Refinement uses single precision on both paths.
 
 ## Maximize GPU throughput
 
@@ -389,7 +415,7 @@ Use the box and residue IDs appropriate for your receptor. Every output model in
 
 Use this checkout or download and extract the **Source code** archive from [Shoal v1.3.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.3.0). Open a terminal in the directory containing `pyproject.toml` and activate a Python 3.10+ virtual environment. Release builds use Python 3.12.
 
-For CUDA streams or `--throughput`, follow [the source installation for CUDA](#1-set-up-cuda). For OpenCL on Windows or Linux, run the following.
+For CUDA streams or CUDA `--throughput`, follow [the source installation for CUDA](#1-set-up-cuda). For OpenCL on Windows or Linux, run the following.
 
 ```sh
 python -m pip install -e .

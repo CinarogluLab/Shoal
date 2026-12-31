@@ -1,5 +1,7 @@
 # Checkpoint a CUDA screen
 
+For Apple silicon and other OpenCL GPUs, see [Screen with OpenCL queues](../README.md#screen-with-opencl-queues).
+
 An eligible [CUDA library screen](../README.md#quick-start-for-cuda-screening) selects throughput automatically. Look for `Automatically selected --throughput` even with `--quiet`. The search can change poses and scores even at the same seed. Use `--standard` to preserve the [standard search](cuda-refinement.md) with or without streams. Only throughput supports `--resume`.
 
 ## Set up Shoal

@@ -72,3 +72,35 @@ class TestOpenCLRefinement(TestCase):
                      (session._coordinates(actual), session._coordinates(expected))):
             self.assertTrue(np.isfinite(a).all())
             np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
+
+    def test_throughput_refresh(self):
+        """An unaligned population only changes that ligand's grid schedule."""
+        try:
+            available = engine.devices()
+        except RuntimeError as exc:
+            self.skipTest(str(exc))
+        if not available:
+            self.skipTest("No OpenCL GPU")
+        example = Path(__file__).resolve().parents[1] / "examples" / "1iep"
+        session = engine.DockingSession(example / "receptor.pdbqt", *cli.read_box(example / "box.txt"))
+        session._build_options = [*session._build_options, "-DSHOAL_CL_THROUGHPUT"]
+        # Force the 12-torsion kernel to get the same butterfly sum with
+        # full evaluations. Both versions share the receptor maps.
+        full = session.fork_queue()
+        full._shape_for = lambda atoms, torsions: (32, 12)
+        ligand = _chain(32, 8, 29)
+        rng = np.random.default_rng(45)
+        starts = [session._initial_states(rng, n, ligand) for n in (16, 13, 24)]
+        ligands = [ligand] * len(starts)
+        buffers = session._batch_buffers(ligands)
+        one = session._ligand_buffers(ligand)
+        for args in ((60, 0.38, False), (54, 0.13, True)):
+            grouped = session._relax_many(starts, ligands, buffers, *args)
+            reference = full._relax_many(starts, ligands, buffers, *args)
+            for initial, got, exact in zip(starts, grouped, reference, strict=True):
+                with self.subTest(poses=len(initial), direct=args[2]):
+                    self._compare(session, got, session._relax(initial, ligand, one, *args))
+                    if not args[2] and len(initial) % 8:
+                        self._compare(session, got, exact)
+                    else:
+                        self.assertFalse(np.array_equal(got.states, exact.states))
