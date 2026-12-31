@@ -198,7 +198,7 @@ inline float2 contact(float r, int t1, int t2) {
 #elif defined(SHOAL_PACKED_CONTACTS) && MAX_ATOMS == 48
 #define SHOAL_WIDE_MASKS
 #endif
-#if defined(SHOAL_PAIR_MASKS) || defined(SHOAL_PACKED_CONTACTS)
+#if defined(SHOAL_PAIR_MASKS) || defined(SHOAL_PACKED_CONTACTS) || defined(SHOAL_WIDE_STREAM)
 // Rigid Vina can pack radii and contact flags in advance. Keep the
 // arithmetic order used by contact().
 inline float2 pair_meta(float r, float ri, float rj, int hyd, int hb) {
@@ -951,15 +951,25 @@ inline float4 receptor_gradient(
 // Evaluate contacts between one moving side-chain atom and its allowed rigid neighbors.
 inline float4 sidechain_gradient(
     float3 point, int type, int sidechain_atom, global const float4 *receptor,
+#ifdef SHOAL_FLEX_TILES
+    global const int *flex_offsets, global const float4 *flex_neighbors
+#else
     global const int *flex_offsets, global const int *flex_neighbors
+#endif
 #ifdef SHOAL_DKOES_SCORING
     , float charge, global const float *receptor_charges
 #endif
 ) {
     float4 result = (float4)(0);
+#ifdef SHOAL_FLEX_TILES
+    int stop = flex_offsets[3 * sidechain_atom + 2];
+    for (int j = flex_offsets[3 * sidechain_atom + 1]; j < stop; j += WIDTH) {
+        float4 atom = flex_neighbors[j];
+#else
     for (int j = flex_offsets[sidechain_atom]; j < flex_offsets[sidechain_atom + 1]; ++j) {
         int index = flex_neighbors[j];
         float4 atom = receptor[index];
+#endif
         float3 delta = point - atom.xyz;
         float r2 = dot(delta, delta);
         if (r2 < CUTOFF2) {
@@ -1272,7 +1282,11 @@ kernel void relax(
 #ifdef SHOAL_AD4
     global const uchar *flex_movable,
 #else
+#ifdef SHOAL_FLEX_TILES
+    global const int *flex_offsets, global const float4 *flex_neighbors,
+#else
     global const int *flex_offsets, global const int *flex_neighbors,
+#endif
 #endif
 #endif
     float4 origin, float inverse_spacing, int4 dims, int4 tiles, int atoms, int torsions,
@@ -1397,6 +1411,16 @@ kernel void relax(
 #endif
         }
         barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef SHOAL_FLEX_TILES
+        // Schedule long side-chain neighbor lists together, then restore the
+        // original atom order before the energy reduction or gradient update.
+        for (int k = lane; k < atoms - ligand_atoms; k += WIDTH) {
+            int i = ligand_atoms + flex_offsets[3 * k];
+            gradients[i] = sidechain_gradient(positions[i].xyz, (int)positions[i].w, k,
+                                               receptor, flex_offsets, flex_neighbors);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+#endif
         float2 energy = (float2)(0);
 #ifdef SHOAL_CL_PROJECTION
         for (int slot = lane; slot < active_count; slot += WIDTH) {
@@ -1416,7 +1440,9 @@ kernel void relax(
             if (type >= 0) {
 #ifdef SHOAL_FLEX
                 if (i >= ligand_atoms) {
-#ifdef SHOAL_AD4
+#ifdef SHOAL_FLEX_TILES
+                    grad = gradients[i];
+#elif defined(SHOAL_AD4)
                     if (flex_movable[i - ligand_atoms])
                         grad = ad4_map_gradient(point.xyz, type, charges[i], maps, dims,
                                                 origin, inverse_spacing, exact);
@@ -1639,7 +1665,13 @@ kernel void relax(
                 float3 axis = normalize(positions[ends.y].xyz - pivot);
                 uint mask = 1u << (bond % 32);
                 global const uint *affected = membership + (bond / 32) * atoms;
-                for (int i = 0; i < atoms; ++i) {
+#ifdef SHOAL_FLEX_TILES
+                int range_code = (int)unit_axes[bond].w;
+                int begin = range_code / 512, end = range_code % 512;
+#else
+                int begin = 0, end = atoms;
+#endif
+                for (int i = begin; i < end; ++i) {
                     if (affected[i] & mask)
                         grad += dot(axis, cross(positions[i].xyz - pivot, gradients[i].xyz));
                 }

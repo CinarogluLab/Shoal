@@ -330,6 +330,47 @@ def _pack4(coords, types=None):
     return result
 
 
+def _sidechain_tiles(receptor):
+    """Pack independent side-chain neighborhoods into coalesced 32-atom tiles.
+
+    Bucket atoms by work, keeping each atom's own neighbors in input order.
+    Offsets store the original atom ID, row start and exclusive limit. Atoms
+    without contacts still receive a zero gradient. There is one copy per
+    receptor, independent of the population and ligand batch size.
+    """
+    rows = receptor.rigid_neighbors
+    ordered = sorted(range(len(rows)), key=lambda i: -len(rows[i]))
+    metadata = np.zeros((len(rows), 3), dtype=np.int32)
+    atoms = _pack4(receptor.rigid.coords, receptor.rigid.types)
+    tiles = []
+    base = 0
+    for start in range(0, len(rows), _WIDTH):
+        group = ordered[start:start + _WIDTH]
+        depth = len(rows[group[0]])
+        tile = np.zeros((depth, _WIDTH, 4), dtype=np.float32)
+        for lane, atom in enumerate(group):
+            ids = rows[atom]
+            first = base + lane
+            metadata[start + lane] = atom, first, first + _WIDTH * len(ids)
+            tile[:len(ids), lane] = atoms[ids]
+        tiles.append(tile.reshape(-1, 4))
+        base += depth * _WIDTH
+    return metadata, np.concatenate(tiles)
+
+
+def _pose_shape(atoms, torsions, flexible):
+    """Select independent compile-time bounds for coordinates and torsion state."""
+    atom_caps = (32, 48, 64, 96, 128)
+    torsion_caps = (8, 12, 16, 24, 32)
+    if flexible:
+        atom_caps += (160, 192, 224, MAX_FLEX_ATOMS)
+        torsion_caps += (48, 64, 80, MAX_FLEX_TORSIONS)
+    if atoms > atom_caps[-1] or torsions > torsion_caps[-1]:
+        raise ValueError(f"A ligand with {atoms} atoms and {torsions} torsions is outside "
+                         f"the supported {atom_caps[-1]}-atom, {torsion_caps[-1]}-torsion limit")
+    return next(x for x in atom_caps if atoms <= x), next(x for x in torsion_caps if torsions <= x)
+
+
 def _ligand_arrays(ligand, scoring="vina"):
     """Pack centered ligand coordinates, torsion masks, and flattened scoring pairs."""
     words = max(1, (len(ligand.axes) + 31) // 32)
@@ -353,8 +394,16 @@ def _ligand_arrays(ligand, scoring="vina"):
         coords[:len(ligand.ligand.coords)] -= ligand.pivot
     else:
         coords = ligand.coords - ligand.pivot
+    directions = _pack4(unit_axes)
+    if isinstance(ligand, FlexibleJob) and scoring == "vina" and len(unit_axes):
+        # The unused component holds integer bounds, exactly representable
+        # in FP32. The kernel still checks membership inside the interval.
+        masks = ligand.affected
+        first = masks.argmax(axis=1)
+        stop = masks.shape[1] - masks[:, ::-1].argmax(axis=1)
+        directions[:, 3] = first * 512 + stop
     buffers = (_pack4(coords, types), membership.ravel(),
-               ligand.axes, _pack4(unit_axes), offsets, peers)
+               ligand.axes, directions, offsets, peers)
     if charges is not None:
         buffers = (*buffers, charges)
     if scoring in _XBSH_SCORERS:
@@ -527,6 +576,8 @@ class DockingSession:
             self._build_options.append(f"-DSHOAL_{scoring.upper()}")
         if flex is not None:
             self._build_options.append("-DSHOAL_FLEX")
+            if scoring == "vina":
+                self._build_options.append("-DSHOAL_FLEX_TILES")
         self._build_options.extend(f"-DVINA_{name}={value:.9e}f"
                                    for name, value in zip(_VINA_WEIGHT_NAMES, weights))
         if warp_reduce:
@@ -573,9 +624,12 @@ class DockingSession:
             if flex is not None:
                 self._flex = read_flexible_receptor(receptor, flex, scoring=scoring)
                 loaded = self._flex.rigid
-                rows = self._flex.rigid_neighbors
-                offsets = np.cumsum([0, *(len(row) for row in rows)], dtype=np.int32)
-                partners = np.asarray([atom for row in rows for atom in row], dtype=np.int32)
+                if scoring == "vina":
+                    offsets, partners = _sidechain_tiles(self._flex)
+                else:
+                    rows = self._flex.rigid_neighbors
+                    offsets = np.cumsum([0, *(len(row) for row in rows)], dtype=np.int32)
+                    partners = np.asarray([atom for row in rows for atom in row], dtype=np.int32)
                 self._flex_buffers = (self._read_buffer(offsets), self._read_buffer(partners))
             elif packed:
                 from . import _cuda_receptor
@@ -640,13 +694,10 @@ class DockingSession:
                               "receptor_and_tiles": time.perf_counter() - compiled}
 
     def _shape_for(self, atoms, torsions):
-        """Pick the smallest built kernel shape that still holds this ligand."""
-        # Only the packed, rigid CUDA stream path has a 32-atom kernel
-        # for ligands with more than eight torsions. Keep other backends
-        # and the unshaped fallback on their existing programs.
-        if self.shapes and self._stream_contacts is not None and atoms <= 32 and 8 < torsions <= 12:
-            return (32, 12)
-        shapes = _SHAPES if self.shapes else _SHAPES[-1:]
+        """Size the kernel for this ligand and any movable side chains."""
+        if self.shapes:
+            return _pose_shape(atoms, torsions, self._flex is not None)
+        shapes = _SHAPES[-1:]
         if self._flex:
             shapes += _FLEX_SHAPES
         for shape in shapes:
@@ -655,18 +706,22 @@ class DockingSession:
         raise ValueError(f"A ligand with {atoms} atoms and {torsions} torsions is outside "
                          f"the supported {shapes[-1][0]}-atom, {shapes[-1][1]}-torsion limit")
 
+    def _shape_source(self, shape):
+        """Specialize independent coordinate and torsion capacities before compilation."""
+        source = self._source
+        for key, original, limit in zip(("ATOMS", "TORSIONS"), _SHAPES[-1], shape, strict=True):
+            marker = f"#define MAX_{key} {original}"
+            if source.count(marker) != 1:
+                raise RuntimeError(f"Expected one {marker} in the kernel source")
+            source = source.replace(marker, f"#define MAX_{key} {limit}")
+        return source
+
     def _kernels_for(self, shape):
         """Return this queue's relaxation kernels for one shape, building on demand."""
         if shape not in self._kernels:
             program = self._programs.get(shape)
             if program is None:
-                largest = _SHAPES[-1]
-                source = self._source.replace(f"#define MAX_ATOMS {largest[0]}",
-                                              f"#define MAX_ATOMS {shape[0]}")
-                source = source.replace(f"#define MAX_TORSIONS {largest[1]}",
-                                        f"#define MAX_TORSIONS {shape[1]}")
-                if source == self._source:
-                    raise RuntimeError("Expected the shape constants in the OpenCL source")
+                source = self._shape_source(shape)
                 program = self._api.Program(self.context,
                                      _batch_source(source)).build(options=self._build_options)
                 self._programs[shape] = program

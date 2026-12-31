@@ -80,7 +80,7 @@ class TestPackedRefinement(TestCase):
     def compare_pass(self, lane, reference, ligand, buffers, peers, count, exact):
         n, t = len(ligand.coords), len(ligand.axes)
         initial = lane._starts([7 + t], [count])
-        shape = (32, 8 if t <= 8 else 12) if n <= 32 else (48, 12)
+        shape = (32 if n <= 32 else 48, 8 if t <= 8 else 12)
         self.assertEqual(lane._shape_for(n, t), shape)
 
         def run(target, poses, runner=reference):

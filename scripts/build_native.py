@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SYSTEMS = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}
 APPLE_BRIDGE = "libocl_icd_wrapper_apple.dylib"
 KERNELS = ("docking.cl", "opencl_populations.cl", "opencl_survivors.cl",
-           "cuda_vectors.cuh", "survivors.cuh", "stream_refine.cuh",
+           "cuda_vectors.cuh", "survivors.cuh", "stream_refine.cuh", "tiled_refine.cuh",
            "receptor_bonds.cuh", "receptor_tiles.cuh")
 
 

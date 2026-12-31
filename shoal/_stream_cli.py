@@ -79,6 +79,12 @@ def _prepare(session, chunk, native, outcomes):
 
 def _groups(session, jobs, reader, first, outcomes, cap):
     """Prefetch two windows and carry the tail of each shape into the next."""
+    # Pack only eligible CUDA inputs together. A single unscored torsion
+    # pivot or a 33rd scoring atom would otherwise demote its whole batch.
+    compact = getattr(session, "_stream_contacts", None) is not None
+    if compact:
+        from ._cuda_pipeline import _compact_group
+
     pending = deque([first])
     buckets = defaultdict(list)
     ahead = 512
@@ -89,7 +95,10 @@ def _groups(session, jobs, reader, first, outcomes, cap):
         window = _prepare(session, jobs[i : i + 512], pending.popleft().result(), outcomes)
         for item in window:
             ligand = item[0]
-            group = buckets[session._shape_for(len(ligand.coords), len(ligand.axes))]
+            shape = session._shape_for(len(ligand.coords), len(ligand.axes))
+            if compact and shape in ((48, 8), (48, 12)) and _compact_group((ligand,)):
+                shape = (40, 12)
+            group = buckets[shape]
             group.append(item)
             if len(group) == cap:
                 yield group[:]

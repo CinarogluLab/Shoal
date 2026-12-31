@@ -231,9 +231,9 @@ def stream_jobs(session, batches, search, seed, cap, streams, throughput=False):
         if cost <= 256 * _MIB and reserve <= spare:
             cell_bytes = cost
             budget -= reserve
-    # The largest shape needs no specialization. Smaller shapes are compiled
-    # once for the pipeline, without modifying the normal session's caches.
-    programs = {_SHAPES[-1]: session.program}
+    # Streamed Vina needs its own module even at the largest capacity.
+    # Programs are shared between lanes, but kernel argument packs are private.
+    programs = {} if session._stream_contacts is not None else {_SHAPES[-1]: session.program}
     pending = deque()
     groups = iter(batches)
 
@@ -378,9 +378,14 @@ def _compact_group(ligands):
     return True
 
 
+def _large_stream(shape):
+    """Preserve the release's receptor tile layout outside its compact ligand classes."""
+    return shape[0] > 64 or shape[1] > 16
+
+
 def _full_grid(shape, counts, limit, exact, *, chunked=False):
-    """The block-cooperative grid kernel requires eight live poses per block."""
-    return (not exact and shape in ((32, 8), (32, 12), (40, 12), (48, 12))
+    """Require complete blocks, including for four-warp modules."""
+    return (not exact and shape[0] <= _MAX_ATOMS and shape[1] <= _MAX_TORSIONS
             and (max(counts) <= limit or (chunked and limit >= 8 and limit % 8 == 0))
             and all(count % 8 == 0 for count in counts))
 
@@ -401,6 +406,15 @@ def _heavy_row(mask, rmsd):
 class _Lane(DockingSession):
     """An isolated set of mutable state for one in-flight group at a time."""
 
+    def _shape_source(self, shape):
+        """Keep regular receptor contact order for the former fallback sizes."""
+        body = super()._shape_source(shape)
+        if self._stream_contacts is None:
+            return body
+        if _large_stream(shape):
+            return "#define SHOAL_WIDE_STREAM\n" + body
+        return "#define SHOAL_PACKED_CONTACTS\n#define SHOAL_CONTACT_WIDTH 4.0f\n" + body
+
     def __init__(self, session, context, programs, search, seed, throughput=False, cells=None):
         # As with fork_queue(), retain the shared map/receptor buffers. Rebind
         # every kernel used here, including the uncertain-distance fallback.
@@ -410,18 +424,14 @@ class _Lane(DockingSession):
         self._throughput = throughput
         self._build_options = [*session._build_options, "-DSHOAL_CUDA_PIPELINE"]
         if throughput:
-            # NVRTC options are part of the cubin cache key. Keep the packed source prefix
-            # intact so the backend still selects its eight-warp stream kernels.
+            # NVRTC includes options in the cache key. Leave the source prefix
+            # intact so the backend can choose the block size for this layout.
             self._build_options.append("-DSHOAL_THROUGHPUT")
-        # Use a private source variant. The session and the largest shape
-        # always take the original index lists, including on other streams.
         self._cell_maps = cells
         if _uses_packed_maps(session, search, throughput):
             if cells is not None:
                 self._build_options.append("-DSHOAL_CELLS")
             self._build_options.append(f"-DSHOAL_GRID_STEPS={search.steps}")
-            self._source = ("#define SHOAL_PACKED_CONTACTS\n#define SHOAL_CONTACT_WIDTH 4.0f\n"
-                            + self._source)
         else:
             self._stream_contacts = None
         self._programs = programs
@@ -550,7 +560,8 @@ class _Lane(DockingSession):
     def _batch_shape(self, ligands):
         """Check compact eligibility once for all refinement passes in this batch."""
         shape = self._shape_for(max(len(x.coords) for x in ligands), max(len(x.axes) for x in ligands))
-        if shape == (48, 12) and self._stream_contacts is not None and _compact_group(ligands):
+        if (shape in ((48, 8), (48, 12)) and self._stream_contacts is not None
+                and _compact_group(ligands)):
             return (40, 12)
         return shape
 
@@ -579,11 +590,12 @@ class _Lane(DockingSession):
         longest = max(counts)
         maps = self._maps
         tiles = self._tile_offsets, self._tile_atoms, self._tiles
-        if self._stream_contacts is not None and shape != _SHAPES[-1]:
+        if self._stream_contacts is not None:
             if self._cell_maps is not None:
                 maps = self._cell_maps
-            tiles = self._stream_contacts
-            # Launch splits must leave all eight warps active in a grid block.
+            if not _large_stream(shape):
+                tiles = self._stream_contacts
+            # Launch splits must fill every warp in a grid block.
             # A ligand that ends early leaves only whole blocks inactive.
             if self._throughput:
                 limit -= limit % 8
