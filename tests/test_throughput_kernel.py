@@ -150,7 +150,7 @@ def test_scaled_population(monkeypatch, starts, steps):
 
 def test_chunked_grid_alignment():
     """Each split needs full eight-pose blocks or the branch-safe generic kernel."""
-    for shape in ((32, 8), (48, 12)):
+    for shape in ((32, 8), (32, 12), (48, 12)):
         assert pipeline._full_grid(shape, [8192, 8192], 512, False, chunked=True)
         assert not pipeline._full_grid(shape, [8192, 8192], 513, False, chunked=True)
         assert not pipeline._full_grid(shape, [2621, 2608], 512, False, chunked=True)
@@ -167,3 +167,56 @@ def test_grid_steps_are_compiled_per_search(monkeypatch, starts, steps):
     assert not list(pipeline.stream_jobs(session, [], search, 42, 32, 1, throughput=True))
     flags = session._api.Program.return_value.build.call_args.kwargs["options"]
     assert [f for f in flags if f.startswith("-DSHOAL_GRID_STEPS=")] == [f"-DSHOAL_GRID_STEPS={steps}"]
+
+
+@pytest.mark.parametrize("voxels,spare,expected", [
+    (4096, 65535, 0),  # One byte short per lane after reserving the table.
+    (4096, 65536, 131072),
+    (4097, 65536, 0),  # The pool rounds up to the next power of two.
+    (8388609, 1 << 30, 0),  # More than the 256 MiB cap.
+])
+def test_shared_cell_table_budget(monkeypatch, voxels, spare, expected):
+    """The first lane owns the optional map. The total budget cannot grow."""
+    session = _session()
+    session._dims = {"w": voxels}
+    session._map_count = 1
+    session._maps = object()
+    session.queue = object()
+    search = Search(starts=512, steps=60)
+    needed = pipeline._lane_bytes(search, 32, True)
+    streams = Mock(side_effect=[object(), object()])
+    launch = Mock()
+    lanes = Mock(side_effect=lambda *a, **k: SimpleNamespace(program=launch, graphs={}))
+    monkeypatch.setattr(pipeline, "supported_platform", lambda: True)
+    monkeypatch.setattr(pipeline, "_memory_budget", lambda *args: needed + spare)
+    monkeypatch.setattr(pipeline, "_Stream", streams)
+    monkeypatch.setattr(pipeline, "_Lane", lanes)
+    assert list(pipeline.stream_jobs(session, [], search, 42, 32, 2, throughput=True)) == []
+    budgets = [call.args[1] for call in streams.call_args_list]
+    assert sum(budgets) == 2 * (needed + spare)
+    assert budgets[0] - expected == budgets[1] >= needed
+    if expected:
+        session._api.Buffer.assert_called_once_with(lanes.call_args_list[0].args[1], 0, size=expected)
+        launch.pack_cells.assert_called_once()
+        table = session._api.Buffer.return_value
+    else:
+        session._api.Buffer.assert_not_called()
+        launch.pack_cells.assert_not_called()
+        table = None
+    assert all(call.kwargs["cells"] is table for call in lanes.call_args_list)
+
+
+def test_cached_heavy_layout():
+    """Match original float cutoffs and atom IDs, including the final mask bit."""
+    for n in (1, 32, 33, 40, 128):
+        mask = np.arange(n) % 4 != 2
+        ids = np.flatnonzero(mask)
+        for rmsd in (1.25, 1.6):
+            row = pipeline._heavy_row(mask.tobytes(), rmsd)
+            expected = np.zeros(131, np.int32)
+            expected[0] = len(ids)
+            cutoff = np.float32(rmsd * rmsd * len(ids))
+            expected[1:3].view(np.float32)[:] = cutoff, np.float32(1e-4 * cutoff)
+            expected[3:3 + len(ids)] = ids
+            np.testing.assert_array_equal(row, expected)
+            assert not row.flags.writeable

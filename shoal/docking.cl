@@ -9,6 +9,14 @@
 #define MAX_ATOMS 128
 #define MAX_TORSIONS 32
 #define MAX_PARAMETERS (6 + MAX_TORSIONS)
+#if defined(SHOAL_CL_RIGID) && MAX_ATOMS == 48
+#define SHOAL_CL_PROJECTION
+#endif
+// Only the 32-atom, eight-torsion throughput specialization reuses
+// intramolecular gradients. Its one-atom lanes retain a private vector.
+#if defined(SHOAL_CL_THROUGHPUT) && MAX_ATOMS == WIDTH && MAX_TORSIONS == 8
+#define SHOAL_CL_REUSE
+#endif
 #ifdef SHOAL_LIN_F9
 #define CUTOFF2 144.0f
 #else
@@ -187,10 +195,12 @@ inline float2 contact(float r, int t1, int t2) {
 
 #if defined(SHOAL_CUDA_PIPELINE) && MAX_ATOMS <= WIDTH
 #define SHOAL_PAIR_MASKS
+#elif defined(SHOAL_PACKED_CONTACTS) && MAX_ATOMS == 48
+#define SHOAL_WIDE_MASKS
 #endif
-#if defined(SHOAL_PAIR_MASKS) || defined(SHOAL_PACKED_CONTACTS)
-// In this rigid Vina specialization every atom owns a lane. Cache the radii
-// and contact predicates once per pose, keeping contact()'s arithmetic order.
+#if defined(SHOAL_PAIR_MASKS) || defined(SHOAL_PACKED_CONTACTS) || defined(SHOAL_WIDE_STREAM)
+// Rigid Vina can pack radii and contact flags in advance. Keep the
+// arithmetic order used by contact().
 inline float2 pair_meta(float r, float ri, float rj, int hyd, int hb) {
     float d = r - ri - rj;
     float overlap = fmin(d, 0.0f);
@@ -774,17 +784,39 @@ kernel void make_maps(
     if (valid) maps[type * dims.w + index3(point, dims.xyz)] = total;
 }
 
+#ifdef SHOAL_CELLS
+// Store the eight corners at the lower grid vertex as two aligned reads.
+// A lookup clamps the vertex to dims-2, so no boundary cell is needed.
+kernel void pack_cells(global const float *maps, global float4 *cells, int4 dims, int n) {
+    int v = get_global_id(0);
+    if (v >= n) return;
+    int dy = dims.x, dz = dims.x * dims.y;
+    int k = v % dims.w;
+    if (k % dy == dy - 1 || k % dz >= dz - dy || k >= dims.w - dz) return;
+    int u = v + dz;
+    cells[2 * v] = (float4)(maps[v], maps[v + 1], maps[v + dy], maps[v + dy + 1]);
+    cells[2 * v + 1] = (float4)(maps[u], maps[u + 1], maps[u + dy], maps[u + dy + 1]);
+}
+#endif
+
 // Interpolate the eight grid corners and return the Cartesian gradient in XYZ
 // and energy in W.
 inline float4 interpolate_map(
     int type, global const float *maps, int4 dims, int3 p, float3 f, float inverse_spacing
 ) {
     int base = type * dims.w + index3(p, dims.xyz);
+#ifdef SHOAL_CELLS
+    float4 lo = ((global const float4*)maps)[2 * base];
+    float4 hi4 = ((global const float4*)maps)[2 * base + 1];
+    float a = lo.x, b = lo.y, c = lo.z, d = lo.w;
+    float e = hi4.x, g = hi4.y, h = hi4.z, i = hi4.w;
+#else
     int dy = dims.x, dz = dims.x * dims.y;
     float a = maps[base],          b = maps[base + 1];
     float c = maps[base + dy],     d = maps[base + dy + 1];
     float e = maps[base + dz],     g = maps[base + dz + 1];
     float h = maps[base + dy + dz], i = maps[base + dy + dz + 1];
+#endif
     float ab = mix(a, b, f.x), cd = mix(c, d, f.x);
     float eg = mix(e, g, f.x), hi = mix(h, i, f.x);
     float bottom = mix(ab, cd, f.y), top = mix(eg, hi, f.y);
@@ -919,15 +951,25 @@ inline float4 receptor_gradient(
 // Evaluate contacts between one moving side-chain atom and its allowed rigid neighbors.
 inline float4 sidechain_gradient(
     float3 point, int type, int sidechain_atom, global const float4 *receptor,
+#ifdef SHOAL_FLEX_TILES
+    global const int *flex_offsets, global const float4 *flex_neighbors
+#else
     global const int *flex_offsets, global const int *flex_neighbors
+#endif
 #ifdef SHOAL_DKOES_SCORING
     , float charge, global const float *receptor_charges
 #endif
 ) {
     float4 result = (float4)(0);
+#ifdef SHOAL_FLEX_TILES
+    int stop = flex_offsets[3 * sidechain_atom + 2];
+    for (int j = flex_offsets[3 * sidechain_atom + 1]; j < stop; j += WIDTH) {
+        float4 atom = flex_neighbors[j];
+#else
     for (int j = flex_offsets[sidechain_atom]; j < flex_offsets[sidechain_atom + 1]; ++j) {
         int index = flex_neighbors[j];
         float4 atom = receptor[index];
+#endif
         float3 delta = point - atom.xyz;
         float r2 = dot(delta, delta);
         if (r2 < CUTOFF2) {
@@ -1240,7 +1282,11 @@ kernel void relax(
 #ifdef SHOAL_AD4
     global const uchar *flex_movable,
 #else
+#ifdef SHOAL_FLEX_TILES
+    global const int *flex_offsets, global const float4 *flex_neighbors,
+#else
     global const int *flex_offsets, global const int *flex_neighbors,
+#endif
 #endif
 #endif
     float4 origin, float inverse_spacing, int4 dims, int4 tiles, int atoms, int torsions,
@@ -1263,6 +1309,26 @@ kernel void relax(
     local float2 partial[WIDTH];
     local int improved;
 #endif
+#ifdef SHOAL_CL_PROJECTION
+    // Assign one lane to each scoring atom when possible. Keep transform,
+    // peer and reduction indices in the prepared atom order.
+    local int active_atoms[MAX_ATOMS], active_count;
+    local float intra_energy[MAX_ATOMS];
+    // Pad the atom dimension so different components access different banks.
+    local float rigid[6][MAX_ATOMS + 1];
+    if (lane == 0) {
+        int n = 0;
+        for (int i = 0; i < atoms; ++i)
+            if (base[i].w >= 0.0f) active_atoms[n++] = i;
+        active_count = n;
+    }
+    // Initialize skipped atoms once. The first loop barrier publishes this layout.
+    for (int i = lane; i < atoms; i += WIDTH) {
+        gradients[i] = (float4)(0);
+        intra_energy[i] = 0.0f;
+        for (int j = 0; j < 6; ++j) rigid[j][i] = 0.0f;
+    }
+#endif
     float2 best_value = (float2)(INFINITY);
 #if MAX_PARAMETERS > 2 * WIDTH
     float4 first = (float4)(0), second = (float4)(0);
@@ -1284,8 +1350,41 @@ kernel void relax(
     uint a_mask = __ballot_sync(0xffffffffu, acceptor(type_self));
     hyd_mask = hydrophobic(type_self) ? hyd_mask : 0u;
     uint hb_mask = (donor(type_self) ? a_mask : 0u) | (acceptor(type_self) ? d_mask : 0u);
+#elif defined(SHOAL_WIDE_MASKS)
+    // A 48-atom pose can assign a second atom to lanes 0-15. Build each
+    // lane's two peer sets once. Bit order preserves the prepared peer order.
+    ulong peer_lo = 0, peer_hi = 0;
+    for (int i = lane; i < atoms; i += WIDTH) {
+        ulong mask = 0;
+        for (int k = peer_offsets[i]; k < peer_offsets[i + 1]; ++k)
+            mask |= 1ULL << peers[k];
+        if (i < WIDTH) peer_lo = mask;
+        else peer_hi = mask;
+    }
+    ulong hyd_types = 0, donor_types = 0, acceptor_types = 0;
+    for (int j = 0; j < MAX_ATOMS; j += WIDTH) {
+        int type = lane + j < atoms ? (int)base[lane + j].w : -1;
+        hyd_types |= (ulong)__ballot_sync(0xffffffffu, hydrophobic(type)) << j;
+        donor_types |= (ulong)__ballot_sync(0xffffffffu, donor(type)) << j;
+        acceptor_types |= (ulong)__ballot_sync(0xffffffffu, acceptor(type)) << j;
+    }
+#endif
+#ifdef SHOAL_CL_REUSE
+#ifndef SHOAL_CL_BATCH
+    int pose_count = get_num_groups(0);
+#endif
+    float3 prior = (float3)(0);
 #endif
     for (int step = 0; step <= iterations; ++step) {
+#ifdef SHOAL_CL_REUSE
+        // Follow CUDA's schedule for this ligand, independent of its batch
+        // neighbors. A short grid population always evaluates every step.
+        const int refresh = exact
+            ? (step % 6 == 0 || step >= iterations - 4)
+            : (pose_count % 8 != 0 || step % 4 == 0 || step == iterations);
+#else
+        const int refresh = 1;
+#endif
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int j = lane; j < torsions; j += WIDTH) {
             float cosine;
@@ -1304,16 +1403,36 @@ kernel void relax(
             );
 #ifdef SHOAL_PAIR_MASKS
             positions[i] = (float4)(point, radius_self);
+#elif defined(SHOAL_WIDE_MASKS)
+            int type = (int)base[i].w;
+            positions[i] = (float4)(point, type >= 0 ? RADII[type] : 0.0f);
 #else
             positions[i] = (float4)(point, base[i].w);
 #endif
         }
         barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef SHOAL_FLEX_TILES
+        // Schedule long side-chain neighbor lists together, then restore the
+        // original atom order before the energy reduction or gradient update.
+        for (int k = lane; k < atoms - ligand_atoms; k += WIDTH) {
+            int i = ligand_atoms + flex_offsets[3 * k];
+            gradients[i] = sidechain_gradient(positions[i].xyz, (int)positions[i].w, k,
+                                               receptor, flex_offsets, flex_neighbors);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+#endif
         float2 energy = (float2)(0);
+#ifdef SHOAL_CL_PROJECTION
+        for (int slot = lane; slot < active_count; slot += WIDTH) {
+            int i = active_atoms[slot];
+#else
         for (int i = lane; i < atoms; i += WIDTH) {
+#endif
             float4 point = positions[i];
 #ifdef SHOAL_PAIR_MASKS
             int type = type_self;
+#elif defined(SHOAL_WIDE_MASKS)
+            int type = (int)base[i].w;
 #else
             int type = (int)point.w;
 #endif
@@ -1321,7 +1440,9 @@ kernel void relax(
             if (type >= 0) {
 #ifdef SHOAL_FLEX
                 if (i >= ligand_atoms) {
-#ifdef SHOAL_AD4
+#ifdef SHOAL_FLEX_TILES
+                    grad = gradients[i];
+#elif defined(SHOAL_AD4)
                     if (flex_movable[i - ligand_atoms])
                         grad = ad4_map_gradient(point.xyz, type, charges[i], maps, dims,
                                                 origin, inverse_spacing, exact);
@@ -1340,7 +1461,7 @@ kernel void relax(
                 grad = ad4_map_gradient(point.xyz, type, charges[i], maps, dims,
                                         origin, inverse_spacing, exact);
 #else
-                if (exact)
+                if (exact && refresh)
                     grad = receptor_gradient(point.xyz, type, receptor, tile_offsets, tile_atoms,
                                              origin, inverse_spacing, dims, tiles
 #ifdef SHOAL_DKOES_SCORING
@@ -1359,14 +1480,25 @@ kernel void relax(
                                            receptor, receptor_sites, tile_offsets, tile_atoms,
                                            origin, inverse_spacing, dims, tiles);
 #endif
+#ifndef SHOAL_CL_PROJECTION
                 energy.x += grad.w;
+#endif
 #ifdef SHOAL_FLEX
                 }
 #endif
                 float intra = 0.0f;
+#ifdef SHOAL_CL_REUSE
+                float3 original = grad.xyz;
+                if (refresh)
+#endif
 #ifdef SHOAL_PAIR_MASKS
                 for (uint todo = peer_bits; todo; todo &= todo - 1) {
                     int peer = __ffs(todo) - 1;
+#elif defined(SHOAL_WIDE_MASKS)
+                ulong hyd = hydrophobic(type) ? hyd_types : 0;
+                ulong hb = (donor(type) ? acceptor_types : 0) | (acceptor(type) ? donor_types : 0);
+                for (ulong todo = i < WIDTH ? peer_lo : peer_hi; todo; todo &= todo - 1) {
+                    int peer = __ffsll(todo) - 1;
 #else
                 for (int k = peer_offsets[i]; k < peer_offsets[i + 1]; ++k) {
                     int peer = peers[k];
@@ -1381,6 +1513,9 @@ kernel void relax(
 #elif defined(SHOAL_PAIR_MASKS)
                         uint bit = 1u << peer;
                         float2 value = pair_meta(r, radius_self, other.w, hyd_mask & bit, hb_mask & bit);
+#elif defined(SHOAL_WIDE_MASKS)
+                        ulong bit = 1ULL << peer;
+                        float2 value = pair_meta(r, point.w, other.w, (hyd & bit) != 0, (hb & bit) != 0);
 #elif defined(SHOAL_LIN_F9)
 #ifdef SHOAL_FLEX
                         int cross_pair = (i < ligand_atoms) != (peer < ligand_atoms);
@@ -1403,10 +1538,34 @@ kernel void relax(
                         grad.xyz += delta * (value.y / r);
                     }
                 }
+#ifdef SHOAL_CL_REUSE
+                if (refresh) prior = grad.xyz - original;
+                else grad.xyz += prior;
+#endif
+#ifdef SHOAL_CL_PROJECTION
+                intra_energy[i] = 0.5f * intra;
+#else
                 energy.y += 0.5f * intra;
+#endif
             }
             gradients[i] = grad;
+#ifdef SHOAL_CL_PROJECTION
+            // Compute torque once while this atom's gradient is available.
+            float3 torque = cross(point.xyz - vload3(0, p), grad.xyz);
+            rigid[0][i] = grad.x;
+            rigid[1][i] = grad.y;
+            rigid[2][i] = grad.z;
+            rigid[3][i] = torque.x;
+            rigid[4][i] = torque.y;
+            rigid[5][i] = torque.z;
+#endif
         }
+#ifdef SHOAL_CL_PROJECTION
+        // Restore the original lane sums, including the upper 16 atom slots.
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int i = lane; i < atoms; i += WIDTH)
+            energy += (float2)(gradients[i].w, intra_energy[i]);
+#endif
 #ifdef SHOAL_CHI
         int chi_start = chi_bounds[0], chi_count = chi_bounds[1];
         for (int k = lane; k < chi_count; k += WIDTH) {
@@ -1422,26 +1581,46 @@ kernel void relax(
         }
 #endif
 #ifdef SHOAL_WARP_REDUCE
-        float2 value = (float2)(warp_sum(energy.x), warp_sum(energy.y));
-        int improved = value.x + value.y < best_value.x + best_value.y;
-        if (improved) best_value = value;
-#else
-        partial[lane] = energy;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lane == 0) {
-            float2 value = (float2)(0);
-            for (int i = 0; i < WIDTH; ++i) value += partial[i];
+        int improved;
+#endif
+        // A partial gradient update cannot replace the best complete score.
+        if (refresh) {
+#ifdef SHOAL_WARP_REDUCE
+            float2 value = (float2)(warp_sum(energy.x), warp_sum(energy.y));
             improved = value.x + value.y < best_value.x + best_value.y;
             if (improved) best_value = value;
-        }
+#else
+            partial[lane] = energy;
+            barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef SHOAL_CL_THROUGHPUT
+            // The lower half of each CUDA butterfly stage suffices for
+            // lane zero. All work-items take the same barriers on OpenCL.
+            for (int offset = WIDTH / 2; offset; offset >>= 1) {
+                if (lane < offset) partial[lane] += partial[lane + offset];
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
 #endif
+            if (lane == 0) {
+#ifdef SHOAL_CL_THROUGHPUT
+                float2 value = partial[0];
+#else
+                float2 value = (float2)(0);
+                for (int i = 0; i < WIDTH; ++i) value += partial[i];
+#endif
+                improved = value.x + value.y < best_value.x + best_value.y;
+                if (improved) best_value = value;
+            }
+#endif
+        }
         barrier(CLK_LOCAL_MEM_FENCE);
-        if (improved) {
+        if (refresh && improved) {
             for (int j = lane; j < stride; j += WIDTH) best[j] = p[j];
         }
         if (step == iterations) break;
 
+#ifndef SHOAL_CL_PROJECTION
         float3 translation = vload3(0, p);
+#endif
         float decay = (float)(iterations - step) / iterations;
         float scale = rate * (0.035f + 0.965f * decay * decay);
         // One lane per DoF projects the Cartesian energy gradients onto the
@@ -1466,6 +1645,11 @@ kernel void relax(
                 else if (membership[i] & (1u << ((j - 6) & 31))) grad += dot(axis, t);
             }
 #else
+#ifdef SHOAL_CL_PROJECTION
+            if (j < 6) {
+#pragma unroll 4
+                for (int i = 0; i < atoms; ++i) grad += rigid[j][i];
+#else
             if (j < 3) {
                 for (int i = 0; i < ligand_atoms; ++i) grad += gradients[i][j];
             } else if (j < 6) {
@@ -1473,6 +1657,7 @@ kernel void relax(
                     float3 torque = cross(positions[i].xyz - translation, gradients[i].xyz);
                     grad += torque[j - 3];
                 }
+#endif
             } else {
                 int bond = j - 6;
                 int2 ends = axes[bond];
@@ -1480,7 +1665,13 @@ kernel void relax(
                 float3 axis = normalize(positions[ends.y].xyz - pivot);
                 uint mask = 1u << (bond % 32);
                 global const uint *affected = membership + (bond / 32) * atoms;
-                for (int i = 0; i < atoms; ++i) {
+#ifdef SHOAL_FLEX_TILES
+                int range_code = (int)unit_axes[bond].w;
+                int begin = range_code / 512, end = range_code % 512;
+#else
+                int begin = 0, end = atoms;
+#endif
+                for (int i = begin; i < end; ++i) {
                     if (affected[i] & mask)
                         grad += dot(axis, cross(positions[i].xyz - pivot, gradients[i].xyz));
                 }

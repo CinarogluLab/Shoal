@@ -21,6 +21,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SYSTEMS = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}
 APPLE_BRIDGE = "libocl_icd_wrapper_apple.dylib"
+KERNELS = ("docking.cl", "opencl_populations.cl", "opencl_survivors.cl",
+           "cuda_vectors.cuh", "survivors.cuh", "stream_refine.cuh", "tiled_refine.cuh",
+           "receptor_bonds.cuh", "receptor_tiles.cuh")
 
 
 def main():
@@ -62,14 +65,10 @@ def main():
         options = [
             "--onedir", "--noconfirm", "--name", "shoal", "--paths", str(ROOT),
             "--distpath", str(target), "--workpath", str(Path(build) / "work"),
-            "--specpath", build, "--add-data", f"{ROOT / 'shoal' / 'docking.cl'}:shoal",
-            "--add-data", f"{ROOT / 'shoal' / 'cuda_vectors.cuh'}:shoal",
-            "--add-data", f"{ROOT / 'shoal' / 'survivors.cuh'}:shoal",
-            "--add-data", f"{ROOT / 'shoal' / 'stream_refine.cuh'}:shoal",
-            "--add-data", f"{ROOT / 'shoal' / 'receptor_bonds.cuh'}:shoal",
-            "--add-data", f"{ROOT / 'shoal' / 'receptor_tiles.cuh'}:shoal",
-            "--collect-all", "pyopencl", "--exclude-module", "cuda",
+            "--specpath", build, "--collect-all", "pyopencl", "--exclude-module", "cuda",
         ]
+        for kernel in KERNELS:
+            options.extend(("--add-data", f"{ROOT / 'shoal' / kernel}:shoal"))
         if host is not None:
             options.extend(("--add-binary", f"{host}:native/build"))
         # Windows OpenCL wheels use a sibling directory for their DLLs. Preserve
@@ -88,8 +87,7 @@ def main():
     if host is not None and not (bundle / "_internal" / "native" / "build" / host.name).is_file():
         raise RuntimeError("Missing CUDA streaming helper in native bundle")
     # The help and version commands do not load the runtime-compiled GPU sources.
-    for kernel in ("docking.cl", "cuda_vectors.cuh", "survivors.cuh", "stream_refine.cuh",
-                   "receptor_bonds.cuh", "receptor_tiles.cuh"):
+    for kernel in KERNELS:
         if (bundle / "_internal" / "shoal" / kernel).read_bytes() != (ROOT / "shoal" / kernel).read_bytes():
             raise RuntimeError(f"Incorrect GPU kernel in native bundle: {kernel}")
     executable = "shoal.exe" if system == "windows" else "shoal"

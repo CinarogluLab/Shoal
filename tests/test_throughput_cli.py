@@ -2,6 +2,7 @@
 
 import csv
 import json
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -87,7 +88,7 @@ def test_defaults_and_standard_stream_output(screen, starts):
 
 
 @pytest.mark.parametrize("bad", [
-    ["--streams", "0"], ["--workers", "2"], ["--backend", "opencl"], ["--staged"],
+    ["--streams", "0"], ["--workers", "2"], ["--staged"],
     ["--auto-stage"], ["--no-shapes"], ["--no-sort-batches"], ["--share-receptor-maps"],
     ["--starts", "1024", "--steps", "120"], ["--starts", "128", "--steps", "120"],
     ["--starts", "64"], ["--steps", "120"], ["--num-modes", "2"],
@@ -381,3 +382,69 @@ def test_throughput_requires_specialized_kernels(screen, monkeypatch, capsys):
         assert cli.main(args) == 1
         assert "SHOAL_CUDA_POSES_PER_BLOCK" in capsys.readouterr().err
         assert not screen.sessions
+
+@pytest.fixture
+def opencl_screen(screen, monkeypatch):
+    """Exercise the portable host, result publication and resume with a fake device."""
+    def no_cuda(*args, **kwargs):
+        pytest.fail("Unexpected CUDA preflight or dispatch")
+
+    from shoal import _cuda_host, structure
+    pipeline = SimpleNamespace(stream_jobs=_cuda_pipeline.stream_jobs)
+    monkeypatch.setitem(sys.modules, "shoal._opencl_pipeline", pipeline)
+    monkeypatch.setattr(_cuda_pipeline, "stream_jobs", no_cuda)
+    monkeypatch.setattr(_cuda_pipeline, "supported_platform", lambda: False)
+    monkeypatch.setattr(_stream_cli, "check_host", no_cuda)
+    monkeypatch.setattr(_cuda_host, "_library", lambda: None)
+    monkeypatch.setattr(_stream_cli, "host_window", structure.host_window)
+    monkeypatch.setattr(_stream_cli, "host_save_many", structure.host_save_many)
+    monkeypatch.setenv("SHOAL_CUDA_POSES_PER_BLOCK", "2")
+    screen.flags = [arg for arg in screen.flags if arg != "--warp-reduce"]
+    screen.flags[screen.flags.index("--backend") + 1] = "opencl"
+    screen.args = [*screen.flags, "--streams", "3", "--batch", "2"]
+    return screen
+
+
+@pytest.mark.parametrize("mode", [[], ["--standard"], ["--throughput"]])
+def test_opencl_stream_search_modes(opencl_screen, mode, capsys):
+    screen = opencl_screen
+    throughput = mode == ["--throughput"]
+    assert cli.main([*screen.args, *mode]) == 0
+    assert "OpenCL queue" in capsys.readouterr().out
+    assert screen.sessions == [(1, 2, 3, False)]
+    assert screen.calls[0][1:] == (42, 2, 3, {"throughput": True} if throughput else {})
+    assert (screen.out / ".shoal/results.sqlite").is_file() == throughput
+    with (screen.out / "scores.csv").open(encoding="utf-8", newline="") as f:
+        records = list(csv.DictReader(f))
+    assert [row["ligand"] for row in records] == sorted(map(str, screen.directory.glob("*.pdbqt")))
+    assert all(row["status"] == "ok" and Path(row["pose_path"]).is_file() for row in records)
+
+
+def test_opencl_stream_resume(opencl_screen):
+    screen = opencl_screen
+    args = [*screen.args, "--throughput"]
+    screen.fail_after = 2
+    assert cli.main(args) == 130
+    assert len(screen.returned) == 2 and not (screen.out / "scores.csv").exists()
+    screen.fail_after = None
+    assert cli.main([*args, "--resume", "--seed", "47"]) == 1
+    assert cli.main([*args, "--resume"]) == 0
+    assert screen.returned == [p.name for p in sorted(screen.directory.glob("*.pdbqt"))]
+    assert cli.main([*args, "--resume"]) == 0
+    assert len(screen.sessions) == 2
+
+
+def test_checkpoint_rejects_different_backend(screen, capsys):
+    assert cli.main(screen.args) == 0
+    assert cli.main([*screen.args, "--backend", "opencl", "--resume"]) == 1
+    assert "checkpoint" in capsys.readouterr().err.lower()
+    assert len(screen.sessions) == 1
+
+
+@pytest.mark.parametrize("bad", [
+    ["--streams", "0"], ["--workers", "2"], ["--staged"], ["--scoring", "lin_f9"],
+    ["--auto-stage"], ["--flex", "side.pdbqt"], ["--num-modes", "2"], ["--seed", "-1"],
+])
+def test_opencl_stream_preflight(opencl_screen, bad):
+    assert cli.main([*opencl_screen.args, "--throughput", *bad]) == 1
+    assert not opencl_screen.sessions and not opencl_screen.out.exists()

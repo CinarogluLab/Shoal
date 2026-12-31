@@ -2,15 +2,17 @@
 
 Shoal docks prepared small molecules into protein binding sites on a GPU. It supports single-ligand docking, library screening, and flexible receptor side chains. The default scoring function is Vina. Shoal uses OpenCL by default and supports [experimental CUDA docking](#experimental-cuda-backend) on NVIDIA GPUs.
 
-[First docking job](#run-your-first-docking-job) · [Screen a library](#screen-a-ligand-library) · [Save the top poses](#save-the-top-poses) · [Maximize GPU throughput](#maximize-gpu-throughput) · [Resume a CUDA screen](#checkpoint-a-cuda-screen) · [Scoring functions](#choose-a-scoring-function) · [Flexible docking](#dock-with-flexible-receptor-side-chains)
+[First docking job](#run-your-first-docking-job) · [Screen a library](#screen-a-ligand-library) · [OpenCL queues](#screen-with-opencl-queues) · [Save the top poses](#save-the-top-poses) · [Maximize GPU throughput](#maximize-gpu-throughput) · [Local scratch](#stage-a-screen-on-local-scratch) · [Resume a CUDA screen](#checkpoint-a-cuda-screen) · [Scoring functions](#choose-a-scoring-function) · [Flexible docking](#dock-with-flexible-receptor-side-chains)
 
 ## Quick start for CUDA screening
+
+Shoal 1.4.0 automatically groups compatible ligands for compact CUDA kernels and sizes the remaining kernels by atom and torsion counts. These optimizations need no extra flags. On shared filesystems, [node-local scratch](#stage-a-screen-on-local-scratch) can reduce small-file traffic. For Apple silicon and other OpenCL devices, see [OpenCL queues](#screen-with-opencl-queues).
 
 **Working with a coding agent?** Point it to the [Shoal throughput skill](.agents/skills/shoal-throughput/SKILL.md) to tune a 512-start, 60-step CUDA screen on your GPU. [Copy an example prompt](#tune-with-an-agent).
 
 [Install the bundle or set up the source version](#1-set-up-cuda) on Windows or Linux x86-64. For a precompiled bundle, replace `shoal` with `.\shoal.exe` in Windows PowerShell or `./shoal` on Linux. From source, use `shoal` or `python -m shoal`. New to docking? [Try one bundled ligand first](#run-your-first-docking-job).
 
-**Fast CUDA screening.** The library examples use the high-throughput search for one pose per ligand. You do not need a speed flag for an eligible command. The single-ligand, OpenCL, flexible-receptor and multi-pose examples use standard search.
+**Fast CUDA screening.** The library examples use the high-throughput search for one pose per ligand. You do not need a speed flag for an eligible command. Single-ligand, flexible-receptor and multi-pose jobs use standard search. OpenCL keeps standard search by default and supports [explicit throughput runs](#screen-with-opencl-queues).
 
 Put one prepared ligand PDBQT per file in a flat `ligands/` directory. Keep the rigid receptor outside it. Choose a new output directory that does not yet exist.
 
@@ -51,7 +53,7 @@ Check the search on the `Recommended:` line. Copy its flags into a new screen wi
 
 ## Install
 
-Choose a precompiled archive from [Shoal v1.3.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.3.0) or [install from source](#build-from-source). All four bundles support OpenCL. The Windows and Linux x86-64 bundles include the CUDA stream helper and tuner. **Bundle users can skip compilation.** For CUDA, [run `install-cuda` once](#1-set-up-cuda).
+Choose a precompiled archive from [Shoal v1.4.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.4.0) or [install from source](#build-from-source). All four bundles support OpenCL. The Windows and Linux x86-64 bundles include the CUDA stream helper and tuner. **Bundle users can skip compilation.** For CUDA, [run `install-cuda` once](#1-set-up-cuda).
 
 | Platform | Release archive |
 | --- | --- |
@@ -134,7 +136,33 @@ For your library, replace `--ligand examples/1iep/ligand.pdbqt examples/p69.pdbq
 
 - Each successful ligand gets **one PDBQT file**. Open that file to see the ranked poses in separate `MODEL` blocks. The score for each pose appears in its `REMARK VINA RESULT` line. The CSV reports only the best score per ligand.
 - The default maximum is 9. Choose a value from 1 through `--finalists` (48 by default). Similar poses are clustered, so fewer than X distinct poses may be available.
-- Throughput mode and CUDA streams support **one output pose**. To save several poses, use standard mode and omit `--throughput`, `--streams` and `--resume`. Changing the search can change rank one.
+- Throughput mode, CUDA streams and OpenCL queues support **one output pose**. To save several poses, use standard mode and omit `--throughput`, `--streams` and `--resume`. Changing the search can change rank one.
+
+## Screen with OpenCL queues
+
+Use a v1.4.0 bundle or a source installation on a GPU that supports OpenCL 1.2 and workgroups of 256 threads. In the examples below, replace `shoal` with `.\shoal.exe` on Windows or `./shoal` on Linux and macOS when running from a bundle. You can run multiple command queues in one process on Apple silicon and NVIDIA GPUs. All queues share receptor maps. Each queue has separate pose buffers. The optional native input helper is used when available.
+
+**Preserve the standard search.** For a rigid Vina screen with one output pose, start with four queues and batches of 64. Use the same GPU, seed, inputs, search settings and energy reduction as the original run.
+
+```sh
+shoal --backend opencl --standard --device 0 --workers 1 --streams 4 --batch 64 \
+  --receptor receptor.pdbqt --config box.txt --ligand-dir ligands \
+  --starts 512 --steps 60 --num-modes 1 --seed 42 --out-dir opencl-standard
+```
+
+**Use CUDA's throughput search on OpenCL.** The following command selects parents by tournament, samples fewer children and reuses gradients in the smallest kernel. It can change the best pose and score. Floating-point arithmetic can also differ across backends, even on the same GPU.
+
+```sh
+shoal --backend opencl --throughput --device 0 --workers 1 --streams 4 --batch 64 \
+  --receptor receptor.pdbqt --config box.txt --ligand-dir ligands \
+  --starts 512 --steps 60 --num-modes 1 --seed 42 --out-dir opencl-throughput
+```
+
+The throughput command writes recovery records in the output directory. Append `--resume` to the same command to continue an interrupted run. Keep the inputs, device, driver, build and search settings fixed. On completion, use `scores.csv` and its `pose_path` column to locate each result.
+
+Both examples use the default rigid Vina weights, three reseeding rounds and 48 finalists with 54 refinement steps. Both accept 1–20 queues, batches of 2–64 ligands and the 256/60, 512/60, 1024/60, 2048/60 and 2048/120 starts/steps combinations. Throughput also supports 128/60 and 8192/120. Omit `--streams` to use conventional OpenCL workers. To compare queue counts, time the same sample in fresh output folders. The stream autotuner is specific to CUDA.
+
+The queues keep candidate coordinates, ranking, RMSD filtering, and final pose selection on the GPU. The GPU uses the same seeded NumPy draw tables as CUDA. Where the device lacks the OpenCL binary64 extension, Shoal applies the mutations to the selected parents on the host to preserve rounding. Refinement uses single precision on both paths.
 
 ## Maximize GPU throughput
 
@@ -154,14 +182,14 @@ The skill uses `--throughput` and the automatic directory index. It sweeps **1�
 
 Use an NVIDIA driver compatible with CUDA 12.9 on Windows or Linux x86-64. Select the GPU number printed by `shoal --backend cuda --list-devices`. The examples below use device 0.
 
-**Precompiled v1.3.0 bundle.** Open a terminal in the extracted `shoal/` directory and run the commands for your platform. The first command downloads the CUDA runtime into `cuda-runtime/`. Use `.\shoal.exe` on Windows or `./shoal` on Linux wherever the examples below use `shoal`.
+**Precompiled v1.4.0 bundle.** Open a terminal in the extracted `shoal/` directory and run the commands for your platform. The first command downloads the CUDA runtime into `cuda-runtime/`. Use `.\shoal.exe` on Windows or `./shoal` on Linux wherever the examples below use `shoal`.
 
 | Platform | One-time setup | Check the GPU |
 | --- | --- | --- |
 | Windows PowerShell | `.\shoal.exe install-cuda` | `.\shoal.exe --backend cuda --list-devices` |
 | Linux | `./shoal install-cuda` | `./shoal --backend cuda --list-devices` |
 
-**Source installation.** Use this checkout or extract the [v1.3.0 source archive](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.3.0). Open the root directory and activate a Python 3.10+ virtual environment. For streams, use MSVC x64 with the Windows SDK or g++ 11 or newer. See the [Linux walkthrough](docs/linux-streams.md) for system packages.
+**Source installation.** Use this checkout or extract the [v1.4.0 source archive](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.4.0). Open the root directory and activate a Python 3.10+ virtual environment. For streams, use MSVC x64 with the Windows SDK or g++ 11 or newer. See the [Linux walkthrough](docs/linux-streams.md) for system packages.
 
 ```sh
 python -m pip install -e ".[cuda]"
@@ -180,7 +208,7 @@ Use a rigid receptor, default Vina weights and fixed refinement. Leave rounds, f
 
 Use `--ligand-dir ligands` in both commands below. The first run creates the index. Subsequent runs reuse it as long as the filenames match. Shoal checks file types while listing the directory and resolves the output folder once for the whole screen.
 
-Throughput requires a ligand directory. An automatically cached directory index works with this mode. A user-supplied `--ligand-index` file requires standard search.
+Use a ligand directory for throughput tuning. For screening, [local scratch](#stage-a-screen-on-local-scratch) also accepts a ZIP. An automatically cached directory index works with this mode. A user-supplied `--ligand-index` file requires standard search.
 
 Shoal stores indexes under `~/.cache/shoal/ligands/`. Set `SHOAL_INDEX_CACHE` to choose another directory, for example on local storage on a compute node. If the cache is unavailable, Shoal still screens the library. You can safely delete the cache between runs.
 
@@ -234,7 +262,7 @@ For implementation details and a reproducible comparison, see [CUDA refinement](
 
 Automatic throughput and explicit `--throughput` use the same checkpoint format. To require that search and reject incompatible settings, specify `--throughput --warp-reduce` and a positive stream count. Use [the supported budgets and settings](docs/throughput.md#prepare-a-full-screen).
 
-[Set up CUDA](#1-set-up-cuda) with the v1.3.0 bundle or source installation. Put prepared ligand PDBQTs directly in `ligands/` and keep the receptor outside it. From the bundle or source root, try the included 1IEP receptor and a fresh output directory.
+[Set up CUDA](#1-set-up-cuda) with the v1.4.0 bundle or source installation. Put prepared ligand PDBQTs directly in `ligands/` and keep the receptor outside it. From the bundle or source root, try the included 1IEP receptor and a fresh output directory.
 
 ```sh
 shoal --throughput --backend cuda --device 0 --warp-reduce --receptor examples/1iep/receptor.pdbqt --config examples/1iep/box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --seed 42 --workers 1 --streams 8 --batch 64 --out-dir screen-1iep
@@ -250,11 +278,30 @@ Resume with the same Shoal build that started the screen. On Windows, Shoal reco
 
 On completion, open `screen-1iep/scores.csv` and follow each `pose_path` to the individual PDBQT in a `part-*` subdirectory. See the [two-ligand example, input requirements and recovery instructions](docs/throughput.md).
 
+### Stage a screen on local scratch
+
+If a cluster stores ligands on Lustre or another shared filesystem, opening thousands of small files can leave the GPU waiting. Use `--local-scratch DIR` to run a checkpointed CUDA screen on the compute node and send compressed results back to `--out-dir`. If the inputs and outputs are already on a fast local drive, ordinary screening avoids the extra copies.
+
+**Local scratch requires CUDA on Windows or Linux x86-64.** The v1.4.0 bundles include the updated native reader. When updating a source checkout, rebuild it with `python scripts/build_cuda_host.py`. First [tune the GPU](#maximize-gpu-throughput) on a local, representative ligand directory. Replace the example stream count and batch cap with the pilot's recommendation.
+
+```sh
+shoal --backend cuda --device 0 --throughput --warp-reduce \
+  --receptor receptor.pdbqt --config box.txt \
+  --ligand-archive /scratch_space/ligands.zip \
+  --local-scratch /scratch_local --out-dir /scratch_space/screen-01 \
+  --starts 512 --steps 60 --num-modes 1 --seed 42 --workers 1 --streams 8 --batch 64
+```
+
+- **Inputs.** Use a flat ZIP of distinct prepared `.pdbqt` files (stored or deflated, up to 1 MiB each, no folders, links or encryption). [Pack the library once](docs/throughput.md#pack-a-large-library) when preparing it. Alternatively use `--ligand-dir /scratch_space/ligands` instead of `--ligand-archive`. This still reads each shared input once. Keep the receptor separate.
+- **Storage.** Use a writable job-local SSD with space for three chunks, their checkpoints and archives. Shoal packs each chunk into a local file, stages one ahead and overlaps docking with ZIP compression and transfer. Each chunk holds up to 10,000 ligands by default. Set `--scratch-chunk-size N` to change the transfer interval in ligands independently of the GPU batch cap. Use a fresh output directory on persistent storage that supports file locking and exclusive file publication. Give each job a separate output directory.
+- **Results.** Each verified `part-000000.zip`, `part-000001.zip`, … contains poses, `scores.csv` and input checksums. The combined `scores.csv` appears after all chunks finish. A path such as `screen-01/part-000000.zip!/poses/L1_out.pdbqt` identifies a member inside a ZIP. [Read archived poses directly](docs/throughput.md#read-archived-poses) or extract the relevant ZIP. Ordinary screens still write individual files.
+- **Recovery.** Append `--resume` to the original command and keep the shared output folder, including `.shoal/`, intact. Surviving local checkpoints recover committed batches. If the node is lost, point `--local-scratch` at fresh storage. Shoal verifies published ZIPs and their inputs, then recomputes any unpublished work. Smaller chunks reduce potential recomputation. Shoal cleans its own completed scratch data after verifying the transfer.
+
 ### Practical tips for large screens
 
 - **Confirm the recommendation.** Time the top configurations on a larger sample with the same output settings. Compare completed ligands per second and check `scores.csv` for failures. If two settings perform similarly, choose the one that uses less memory.
 - **Keep the GPU fed.** Run one library command per receptor instead of launching Shoal per ligand. Use fast local storage for inputs and poses when possible. A single process can reuse its receptor grids across all batches.
-- **Scale across GPUs.** Split the library into disjoint subsets. For `--throughput`, put each subset in a separate ligand directory. Run one command per GPU with its own `--device`, inputs and output directory. Reuse a pilot on equivalent machines.
+- **Scale across GPUs.** Split the library into disjoint subsets. Give each subset its own ligand directory or input ZIP. Run one command per GPU with its own `--device`, inputs and output directory. Reuse a pilot on equivalent machines.
 - **Retune when the workload changes.** Repeat the pilot after changing starts, steps, scoring, output modes, refinement, backend or Shoal version, or after substantial changes to the GPU, host, storage, receptor or library.
 - **Using a flexible receptor, another scoring function or multiple output poses?** Omit `--throughput`, `--resume` and `--streams` and tune conventional workers with your actual search options. The same approach works with OpenCL.
 
@@ -304,7 +351,7 @@ For the checkpointed search, use the [throughput pilot](docs/stream-tuning.md#tu
 
 ## Experimental CUDA backend
 
-[Set up CUDA for the v1.3.0 bundle or source installation](#1-set-up-cuda) on Windows or Linux x86-64 with a CUDA 12.9-compatible NVIDIA driver. When moving a bundle, keep `cuda-runtime/` and `_internal/` with the executable.
+[Set up CUDA for the v1.4.0 bundle or source installation](#1-set-up-cuda) on Windows or Linux x86-64 with a CUDA 12.9-compatible NVIDIA driver. When moving a bundle, keep `cuda-runtime/` and `_internal/` with the executable.
 
 Check the GPU, then run the prepared example:
 
@@ -387,9 +434,9 @@ Use the box and residue IDs appropriate for your receptor. Every output model in
 
 ## Build from source
 
-Use this checkout or download and extract the **Source code** archive from [Shoal v1.3.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.3.0). Open a terminal in the directory containing `pyproject.toml` and activate a Python 3.10+ virtual environment. Release builds use Python 3.12.
+Use this checkout or download and extract the **Source code** archive from [Shoal v1.4.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.4.0). Open a terminal in the directory containing `pyproject.toml` and activate a Python 3.10+ virtual environment. Release builds use Python 3.12.
 
-For CUDA streams or `--throughput`, follow [the source installation for CUDA](#1-set-up-cuda). For OpenCL on Windows or Linux, run the following.
+For CUDA streams or CUDA `--throughput`, follow [the source installation for CUDA](#1-set-up-cuda). For OpenCL on Windows or Linux, run the following.
 
 ```sh
 python -m pip install -e .

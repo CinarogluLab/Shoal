@@ -9,6 +9,7 @@ There are no imports of CUDA bindings on the OpenCL path.
 from collections import deque
 from contextlib import ExitStack
 from copy import copy
+from functools import lru_cache
 import ctypes
 import time
 
@@ -218,9 +219,21 @@ def stream_jobs(session, batches, search, seed, cap, streams, throughput=False):
     session.prepare_maps()
     session.context.synchronize()
     budget = _memory_budget(session, search, cap, streams, throughput)
-    # The largest shape needs no specialization. Smaller shapes are compiled
-    # once for the pipeline, without modifying the normal session's caches.
-    programs = {_SHAPES[-1]: session.program}
+    # Allocate one immutable corner table for this search. Retain the
+    # ordinary maps for large boxes, low-memory devices and generic kernels.
+    cells = None
+    cell_bytes = 0
+    spare = budget - _lane_bytes(search, cap, throughput)
+    if spare > 0 and _uses_packed_maps(session, search, throughput):
+        voxels = int(session._dims["w"]) * session._map_count
+        cost = _allocation_size(32 * voxels)
+        reserve = (cost + streams - 1) // streams
+        if cost <= 256 * _MIB and reserve <= spare:
+            cell_bytes = cost
+            budget -= reserve
+    # Streamed Vina needs its own module even at the largest capacity.
+    # Programs are shared between lanes, but kernel argument packs are private.
+    programs = {} if session._stream_contacts is not None else {_SHAPES[-1]: session.program}
     pending = deque()
     groups = iter(batches)
 
@@ -243,12 +256,22 @@ def stream_jobs(session, batches, search, seed, cap, streams, throughput=False):
     # on ALL streams before destroying graphs, buffers, modules or pinned pages.
     with ExitStack() as resources, ExitStack() as graphs, ExitStack() as drains:
         lanes = []
-        for _ in range(streams):
-            context = _Stream(session, budget, cap, resources, drains)
-            lane = _Lane(session, context, programs, search, int(seed), throughput=throughput)
+        for index in range(streams):
+            # Own the shared table in the first stream's temporary pool.
+            # All streams drain before its allocation is released.
+            extra = cell_bytes if index == 0 else 0
+            context = _Stream(session, budget + extra, cap, resources, drains)
+            if extra:
+                cells = session._api.Buffer(context, 0, size=extra)
+            lane = _Lane(session, context, programs, search, int(seed),
+                         throughput=throughput, cells=cells)
             graphs.callback(_release_all, session._api, session._api.driver.cuGraphExecDestroy,
                             lane.graphs.values())
             lanes.append(lane)
+        if cells is not None:
+            lanes[0].program.pack_cells(session.queue, (voxels,), (128,), session._maps,
+                                        cells, session._dims, np.int32(voxels))
+            session.context.synchronize()
         for lane in lanes:
             dispatch(lane)
         while pending:
@@ -339,17 +362,60 @@ def _draw_table(rng, starts, center, size, torsions, history, throughput=False):
     return table
 
 
+def _uses_packed_maps(session, search, throughput):
+    return session._stream_contacts is not None and (
+        throughput or (search.starts, search.steps) == (512, 60))
+
+
+def _compact_group(ligands):
+    """The compact CUDA kernel needs every scoring atom and torsion pivot in one warp."""
+    for ligand in ligands:
+        if len(ligand.coords) > 40:
+            return False
+        active = ligand.types >= 0
+        if np.count_nonzero(active) > 32 or not active[ligand.axes].all():
+            return False
+    return True
+
+
+def _large_stream(shape):
+    """Preserve the release's receptor tile layout outside its compact ligand classes."""
+    return shape[0] > 64 or shape[1] > 16
+
+
 def _full_grid(shape, counts, limit, exact, *, chunked=False):
-    """The block-cooperative grid kernel requires eight live poses per block."""
-    return (not exact and shape in ((32, 8), (48, 12))
+    """Require complete blocks, including for four-warp modules."""
+    return (not exact and shape[0] <= _MAX_ATOMS and shape[1] <= _MAX_TORSIONS
             and (max(counts) <= limit or (chunked and limit >= 8 and limit % 8 == 0))
             and all(count % 8 == 0 for count in counts))
+
+
+@lru_cache(maxsize=4096)
+def _heavy_row(mask, rmsd):
+    """Share the immutable comparison layout for equal heavy-atom masks."""
+    ids = np.flatnonzero(np.frombuffer(mask, dtype=np.bool_))
+    row = np.zeros(131, np.int32)
+    cutoff = np.float32(rmsd * rmsd * len(ids))
+    row[0] = len(ids)
+    row[1:3].view(np.float32)[:] = cutoff, np.float32(1e-4 * cutoff)
+    row[3:3 + len(ids)] = ids
+    row.flags.writeable = False
+    return row
 
 
 class _Lane(DockingSession):
     """An isolated set of mutable state for one in-flight group at a time."""
 
-    def __init__(self, session, context, programs, search, seed, throughput=False):
+    def _shape_source(self, shape):
+        """Keep regular receptor contact order for the former fallback sizes."""
+        body = super()._shape_source(shape)
+        if self._stream_contacts is None:
+            return body
+        if _large_stream(shape):
+            return "#define SHOAL_WIDE_STREAM\n" + body
+        return "#define SHOAL_PACKED_CONTACTS\n#define SHOAL_CONTACT_WIDTH 4.0f\n" + body
+
+    def __init__(self, session, context, programs, search, seed, throughput=False, cells=None):
         # As with fork_queue(), retain the shared map/receptor buffers. Rebind
         # every kernel used here, including the uncertain-distance fallback.
         self.__dict__.update(vars(session))
@@ -358,15 +424,14 @@ class _Lane(DockingSession):
         self._throughput = throughput
         self._build_options = [*session._build_options, "-DSHOAL_CUDA_PIPELINE"]
         if throughput:
-            # NVRTC options are part of the cubin cache key. Keep the packed source prefix
-            # intact so the backend still selects its eight-warp stream kernels.
+            # NVRTC includes options in the cache key. Leave the source prefix
+            # intact so the backend can choose the block size for this layout.
             self._build_options.append("-DSHOAL_THROUGHPUT")
-        # Use a private source variant. The session and the largest shape
-        # always take the original index lists, including on other streams.
-        if self._stream_contacts is not None and (throughput or (search.starts, search.steps) == (512, 60)):
+        self._cell_maps = cells
+        if _uses_packed_maps(session, search, throughput):
+            if cells is not None:
+                self._build_options.append("-DSHOAL_CELLS")
             self._build_options.append(f"-DSHOAL_GRID_STEPS={search.steps}")
-            self._source = ("#define SHOAL_PACKED_CONTACTS\n#define SHOAL_CONTACT_WIDTH 4.0f\n"
-                            + self._source)
         else:
             self._stream_contacts = None
         self._programs = programs
@@ -492,8 +557,15 @@ class _Lane(DockingSession):
             np.int32(stride), np.int32(target), np.int32(mutations), np.int32(fresh))
         return out, sizes
 
+    def _batch_shape(self, ligands):
+        """Check compact eligibility once for all refinement passes in this batch."""
+        shape = self._shape_for(max(len(x.coords) for x in ligands), max(len(x.axes) for x in ligands))
+        if (shape in ((48, 8), (48, 12)) and self._stream_contacts is not None
+                and _compact_group(ligands)):
+            return (40, 12)
+        return shape
 
-    def _launch(self, ligands, buffers, peer_counts, initial, counts, rate, *, exact=False):
+    def _launch(self, ligands, buffers, peer_counts, initial, counts, rate, *, exact=False, shape=None):
         """Populate the rigid ten-int descriptor consumed by relax_batch."""
         jobs = []
         atoms = torsions = peers = states = poses = coords = 0
@@ -510,15 +582,20 @@ class _Lane(DockingSession):
         state = self._slot("states", states * 4)
         scores = self._slot("scores", poses * 8)
         positions = self._slot("positions", coords * 16)
-        shape = self._shape_for(max(job[0] for job in jobs), max(job[1] for job in jobs))
+        if shape is None:
+            shape = self._batch_shape(ligands)
         _, relax = self._kernels_for(shape)
         steps = self.search.refine_steps if exact else self.search.steps
         limit = _MAX_POSES // len(jobs)
         longest = max(counts)
+        maps = self._maps
         tiles = self._tile_offsets, self._tile_atoms, self._tiles
-        if self._stream_contacts is not None and shape != _SHAPES[-1]:
-            tiles = self._stream_contacts
-            # Launch splits must leave all eight warps active in a grid block.
+        if self._stream_contacts is not None:
+            if self._cell_maps is not None:
+                maps = self._cell_maps
+            if not _large_stream(shape):
+                tiles = self._stream_contacts
+            # Launch splits must fill every warp in a grid block.
             # A ligand that ends early leaves only whole blocks inactive.
             if self._throughput:
                 limit -= limit % 8
@@ -531,7 +608,7 @@ class _Lane(DockingSession):
         for start in range(0, longest, limit):
             size = min(limit, longest - start)
             relax(self.queue, (size * _WIDTH, len(jobs)), (_WIDTH, 1),
-                  initial, state, scores, positions, *buffers, self._maps, self._receptor,
+                  initial, state, scores, positions, *buffers, maps, self._receptor,
                   tiles[0], tiles[1], self._origin, np.float32(1 / self.spacing),
                   self._dims, tiles[2], np.int32(steps), np.float32(rate), np.int32(exact),
                   np.int32(start), metadata)
@@ -539,13 +616,7 @@ class _Lane(DockingSession):
 
     def _layout(self, heavy, rmsd):
         """Build the heavy-atom layout and two float cutoffs used by pair_resident."""
-        layout = np.zeros((len(heavy), 131), np.int32)
-        for row, mask in zip(layout, heavy, strict=True):
-            ids = np.flatnonzero(mask)
-            cutoff = np.float32(rmsd * rmsd * len(ids))
-            row[0] = len(ids)
-            row[1:3].view(np.float32)[:] = cutoff, np.float32(1e-4 * cutoff)
-            row[3:3 + len(ids)] = ids
+        layout = np.stack([_heavy_row(mask.tobytes(), rmsd) for mask in heavy])
         return self._upload(("heavy", rmsd), layout)
 
     def _selection_graph(self, n, stride, population, metadata, states, scores, positions,
@@ -680,8 +751,7 @@ class _Lane(DockingSession):
         order = sorted(range(len(items)), reverse=True,
                        key=lambda i: (len(items[i].coords), len(items[i].axes)))
         ligands = [items[i] for i in order]
-        self._shape_for(max(len(ligand.coords) for ligand in ligands),
-                        max(len(ligand.axes) for ligand in ligands))
+        shape = self._batch_shape(ligands)
         buffers, peers = self._geometry_buffers(ligands)
         heavy = [self._heavy_atoms(ligand) for ligand in ligands]
         widths = [7 + len(ligand.axes) for ligand in ligands]
@@ -692,17 +762,17 @@ class _Lane(DockingSession):
         initial = self._starts(widths, counts)
         layout = self._layout(heavy, 1.6)
         for rate in (0.38, 0.28, 0.22):
-            batch = self._launch(ligands, buffers, peers, initial, counts, rate)
+            batch = self._launch(ligands, buffers, peers, initial, counts, rate, shape=shape)
             parents, stride, counts = yield from self._survivors(batch, heavy, layout, 1.6)
             initial, counts = self._children(parents, stride, widths, counts, histories)
-        batch = self._launch(ligands, buffers, peers, initial, counts, 0.22)
+        batch = self._launch(ligands, buffers, peers, initial, counts, 0.22, shape=shape)
         layout = self._layout(heavy, 1.25)
         packet, stride, counts = yield from self._survivors(batch, heavy, layout, 1.25)
         sources = [packet.pointer + 4 * (stride * i + 2 + self.search.finalists)
                    for i in range(len(ligands))]
         final = self._pack_states(sources, widths, counts)
         explored = time.perf_counter()
-        batch = self._launch(ligands, buffers, peers, final, counts, 0.13, exact=True)
+        batch = self._launch(ligands, buffers, peers, final, counts, 0.13, exact=True, shape=shape)
         poses = yield from self._top(batch, ligands)
         finished = time.perf_counter()
         # Maps were built once, before dispatching any batch. Wall times

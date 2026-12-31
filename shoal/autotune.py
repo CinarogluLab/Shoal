@@ -267,6 +267,8 @@ def _use_streams(args, count):
     required = args.throughput or args.tune_streams or args.stream_counts
     if args.tune_streams is False or (not required and args.backend != "cuda"):
         return False
+    if args.backend != "cuda":
+        raise ValueError("Stream tuning requires --backend cuda")
     try:
         cli._stream_requirements(_trial_args(args, 1, _CONTROL[1], 1))
         if not args.throughput and count < _CONTROL[1]:

@@ -266,28 +266,18 @@ def _pack_pose_warps(source, warps):
     return source[:start] + kernels
 
 
-def _stream_kernels(source):
-    """Specialize only rigid, packed, eight-warp batches. Keep the single-pose kernel."""
-    if "#define MAX_ATOMS 32\n" in source:
-        body = Path(__file__).with_name("stream_refine.cuh").read_text(encoding="utf-8")
-        start = source.index('extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(')
-        end = source.index("\n}", start) + 2
-        return (source[:start] + body + "\n#define SHOAL_GRID_PASS\n" + body
-                + "\n#undef SHOAL_GRID_PASS\n" + source[end:])
-    if "#define MAX_ATOMS 48\n" in source:
-        # Keep the existing multi-atom loop for larger ligands. Eliminate
-        # the receptor-atom branch only in the grid entry point.
-        start = source.index('extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(')
-        end = source.index("\n}", start) + 2
-        grid = source[start:end].replace("void relax_batch(", "void relax_grid(")
-        grid = grid.replace("int iterations, float rate, int exact,",
-                            "int requested_steps, float rate, int direct,")
-        grid = grid.replace("int warp = threadIdx.y;",
-                            "constexpr int exact = 0, iterations = SHOAL_GRID_STEPS;\n    int warp = threadIdx.y;")
-        if "int requested_steps" not in grid or "constexpr int exact" not in grid:
-            raise RuntimeError("Could not specialize the CUDA grid pass")
-        return source + "\n" + grid + "\n"
-    return source
+def _stream_kernels(source, warps):
+    """Use the same tiled refinement body for grid and direct-contact launches."""
+    compact = ("#define MAX_ATOMS 40\n" in source or
+               ("#define MAX_ATOMS 32\n" in source and
+                ("#define MAX_TORSIONS 8\n" in source or "#define MAX_TORSIONS 12\n" in source)))
+    filename = "stream_refine.cuh" if compact else "tiled_refine.cuh"
+    body = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+    start = source.index(f'extern "C" __global__ __launch_bounds__(WIDTH * {warps}) void relax_batch(')
+    end = source.index("\n}", start) + 2
+    return (source[:start] + f"#define SHOAL_BLOCK_POSES {warps}\n" + body
+            + "\n#define SHOAL_GRID_PASS\n" + body
+            + "\n#undef SHOAL_GRID_PASS\n#undef SHOAL_BLOCK_POSES\n" + source[end:])
 
 
 def _cuda_source(source, warps):
@@ -323,8 +313,8 @@ def _cuda_source(source, warps):
     source = source[:start] + "        value += __shfl_xor_sync(0xffffffffu, value, offset);" + source[end:]
     if warps > 1:
         source = _pack_pose_warps(source, warps)
-        if source.startswith("#define SHOAL_PACKED_CONTACTS"):
-            source = _stream_kernels(source)
+        if source.startswith(("#define SHOAL_PACKED_CONTACTS", "#define SHOAL_WIDE_STREAM")):
+            source = _stream_kernels(source, warps)
     header = Path(__file__).with_name("cuda_vectors.cuh").read_text(encoding="utf-8")
     source += "\n" + Path(__file__).with_name("survivors.cuh").read_text(encoding="utf-8")
     return header + "\n" + source
@@ -367,6 +357,9 @@ class Program:
         self.warps = int(os.environ.get("SHOAL_CUDA_POSES_PER_BLOCK", "2"))
         if source.startswith("#define SHOAL_PACKED_CONTACTS"):
             self.warps = 8
+        elif source.startswith("#define SHOAL_WIDE_STREAM"):
+            # Fewer concurrent poses keep the four-word layout under 48 KiB.
+            self.warps = 4
         if self.warps not in (1, 2, 4, 8):
             raise ValueError("SHOAL_CUDA_POSES_PER_BLOCK must be 1, 2, 4, or 8")
 
@@ -411,6 +404,7 @@ class Kernel:
         if self.arguments is None:
             count = len(args) + (self.warps > 1)
             self.arguments = (ctypes.c_uint64 * (2 * count))()
+            self._argument_bytes = memoryview(self.arguments).cast("B")
             base = ctypes.addressof(self.arguments)
             self.addresses = (ctypes.c_void_p * count)(
                 *(base + 16 * i for i in range(count)))
@@ -421,7 +415,11 @@ class Kernel:
                 self.arguments[2 * i] = 0
             else:
                 raw = arg.tobytes()
-                ctypes.memmove(self.addresses[i], raw, len(raw))
+                # Each address points to one fixed 16-byte CUDA argument.
+                # Copy small scalars in place without a ctypes call per slot.
+                if len(raw) > 16:
+                    raise ValueError("CUDA kernel argument exceeds its 16-byte slot")
+                self._argument_bytes[16 * i:16 * i + len(raw)] = raw
         if self.warps > 1:
             self.arguments[2 * len(args)] = poses
         queue.context.activate()

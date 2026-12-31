@@ -83,6 +83,24 @@ def _temporary(destination, **options):
         Path(pending.name).unlink(missing_ok=True)
 
 
+@contextmanager
+def _locked(path):
+    """Keep a single writer for a local checkpoint or a shared scratch run."""
+    _check_path(path)
+    with path.open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise OSError(f"Cannot lock checkpoint, another screen may be running: {path}") from exc
+        yield
+
+
 class Formatter:
     """Use the native top-pose encoder when available and Ligand.model otherwise."""
 
@@ -166,12 +184,13 @@ class Results:
     finish on the main thread. File writers never touch the SQLite connection.
     """
 
-    def __init__(self, args, jobs, search, layout, writers, chunk):
+    def __init__(self, args, jobs, search, layout, writers, chunk, *, packed=None):
         if layout != "parts" or not 1 <= writers <= 10 or not 1 <= chunk <= 64:
             raise ValueError("Invalid checkpoint output layout")
         if not 1 <= args.batch <= 64:
             raise ValueError("Checkpoint support requires --batch 1 through 64")
         self.args = args
+        self.packed = packed
         self.jobs = jobs
         self.search = search
         self.root = Path(args.out_dir)
@@ -211,19 +230,7 @@ class Results:
 
     def _lock(self):
         """Hold a nonblocking, process-wide filesystem lock for the run lifetime."""
-        path = self.stage / "lock"
-        _check_path(path)
-        lock = self.stack.enter_context(path.open("a+b"))
-        lock.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise OSError(f"Cannot lock checkpoint, another screen may be running: {path}") from exc
+        self.stack.enter_context(_locked(self.stage / "lock"))
 
     def _open(self):
         """Initialize a fresh WAL or check the signature of an existing journal."""
@@ -265,6 +272,17 @@ class Results:
                            "data BLOB NOT NULL)")
 
         self.form = Formatter()
+        if self.packed is not None:
+            # ZIP publication consumes the journal directly, with no loose pose files.
+            if resume:
+                for i, record in enumerate(self._journal()):
+                    if record is not None:
+                        source = self.jobs[i][0]
+                        path, score, digest, _ = record
+                        if self.packed.digest(source) != digest:
+                            raise ValueError(f"Previously docked input changed: {source}")
+                        self.records[source] = (path, score)
+            return
         self.workers = [self.stack.enter_context(ThreadPoolExecutor(max_workers=1))
                         for _ in self.parts]
         for part in self.parts:
@@ -345,8 +363,9 @@ class Results:
             self.records[source] = (path, score)
         if not getattr(self.args, "quiet", False):
             cli._log(f"Committed {len(self.records)}/{len(self.jobs)}")
-        for lane, block in blocks:
-            self._submit(lane, block)
+        if self.packed is None:
+            for lane, block in blocks:
+                self._submit(lane, block)
 
     def _journal(self):
         """Replay writer rotation while indexing digests by original input position."""
@@ -460,5 +479,8 @@ class Results:
         self._drain()
         if self.failed:
             raise RuntimeError("A pose writer failed. Use --resume to recover committed results.")
-        self._scores(verify=self.args.resume and _check_path(self.summary))
+        if self.packed is None:
+            self._scores(verify=self.args.resume and _check_path(self.summary))
+        elif len(self.records) != len(self.jobs):
+            raise RuntimeError("Missing poses in the scratch checkpoint")
         self.records = {src: self.records[src] for src, _ in self.jobs}

@@ -122,6 +122,13 @@ def _parser(*, tuning=False):
     inputs.add_argument("--size", nargs=3, type=float, metavar=("X", "Y", "Z"), help="box dimensions in Å")
     inputs.add_argument("--spacing", type=float, help="receptor-based map spacing in Å (default: 0.375)")
     if not tuning:
+        inputs.add_argument("--local-scratch", type=Path, metavar="DIR",
+                            help="stage throughput chunks on this node-local disk, then publish "
+                                 "verified pose ZIPs and scores.csv in --out-dir")
+        inputs.add_argument("--ligand-archive", type=Path, metavar="FILE.zip",
+                            help="flat ZIP of prepared PDBQTs instead of --ligand-dir with --local-scratch")
+        inputs.add_argument("--scratch-chunk-size", type=int, metavar="N",
+                            help="ligands per recoverable output ZIP with --local-scratch (default 10000)")
         outputs = inputs.add_mutually_exclusive_group()
         outputs.add_argument("--out", type=Path, help="output PDBQT for one ligand")
         outputs.add_argument("--out-dir", type=Path,
@@ -151,11 +158,12 @@ def _parser(*, tuning=False):
                            "rigid CUDA Vina directory screens with --num-modes 1 can automatically "
                            "use a different, checkpointed throughput search.")
     mode.add_argument("--throughput", action="store_true",
-                      help="require throughput search at a supported fixed budget with --backend cuda "
-                           "--warp-reduce --num-modes 1 --ligand-dir. "
-                           + ("Tune only positive CUDA stream counts." if tuning else
-                              "Requires positive --streams and a fresh --out-dir or --resume. "
-                              "Writes individual poses and scores.csv."))
+                      help="require throughput search at a supported fixed budget with --num-modes 1 "
+                           "and a prepared library. "
+                           + ("Tune only positive CUDA stream counts with --backend cuda --warp-reduce."
+                              if tuning else
+                              "Use --backend opencl or --backend cuda --warp-reduce, positive --streams "
+                              "and a fresh --out-dir or --resume. Writes scores.csv and poses (ZIPs with --local-scratch on CUDA)."))
     defaults = Search()
     search.add_argument("--starts", type=int, default=defaults.starts,
                         help="initial poses per ligand (default: %(default)s)")
@@ -184,9 +192,10 @@ def _parser(*, tuning=False):
     if not tuning:
         gpu.add_argument("--list-devices", action="store_true", help="list GPUs for the selected backend and exit")
         gpu.add_argument("--streams", type=int, metavar="N", choices=range(_MAX_STREAMS + 1), default=0,
-                         help=f"CUDA batch streams in one process (1–{_MAX_STREAMS}, Windows or Linux x86-64 native build, "
-                              "fixed rigid top-1 Vina). Explicit 0 uses conventional workers. "
-                              "Automatic throughput uses up to 3 streams and batch 32 by default.")
+                         help=f"OpenCL queues or CUDA streams in one process (1–{_MAX_STREAMS}, "
+                              "fixed rigid top-1 Vina). OpenCL defaults to standard search. CUDA "
+                              "requires the Windows or Linux x86-64 native build and --warp-reduce. "
+                              "Explicit 0 uses conventional workers.")
         gpu.add_argument("--batch", type=int, default=16, help="ligands per worker's GPU batch (default: %(default)s)")
         gpu.add_argument("--workers", type=int, default=7,
                          help="maximum concurrent processes on the selected GPU (default: %(default)s)")
@@ -592,7 +601,7 @@ def _dispatch(args, center, size, shards, search, candidate_modes, gnina, summar
 
         _stream_requirements(args)
         if len(shards) != 1 or candidate_modes != 1 or gnina is not None:
-            raise ValueError("CUDA streaming requires one shard, one mode and no rescoring")
+            raise ValueError("Streaming requires one shard, one mode and no rescoring")
         return screen(args, center, size, search, planned=(shards[0], summary))
     temporary = TemporaryDirectory(prefix="shoal-scores-") if summary is not None else nullcontext(None)
     with temporary as folder:
@@ -609,7 +618,7 @@ def _dispatch(args, center, size, shards, search, candidate_modes, gnina, summar
 
 
 def _stream_requirements(args):
-    """Validate the selected search against its own supported CUDA budgets."""
+    """Validate the shared search budgets and backend-specific requirements."""
     from . import _cuda_pipeline as pipeline
 
     throughput = getattr(args, "throughput", False)
@@ -620,8 +629,10 @@ def _stream_requirements(args):
     if (args.starts, args.steps) not in budgets:
         choices = ", ".join(f"{starts}/{steps}" for starts, steps in budgets)
         raise ValueError(f"{flag} requires fixed refinement at one of {choices} (starts/steps)")
-    if args.backend != "cuda" or args.workers != 1 or not args.warp_reduce:
-        raise ValueError("--streams requires --backend cuda --workers 1 --warp-reduce")
+    if args.workers != 1:
+        raise ValueError("--streams requires --workers 1")
+    if args.backend == "cuda" and not args.warp_reduce:
+        raise ValueError("CUDA --streams requires --warp-reduce")
     if (args.scoring != "vina" or args.vina_weights or args.flex or args.maps or args.gnina_rescore
             or args.num_modes != 1 or args.share_receptor_maps is True):
         raise ValueError("--streams requires rigid default Vina scoring and --num-modes 1")
@@ -631,11 +642,12 @@ def _stream_requirements(args):
                          "--refine-steps 54, default shapes and batch sorting")
     if not 2 <= args.batch <= 64 or args.seed < 0:
         raise ValueError("--streams needs a batch cap between 2 and 64 and a nonnegative seed")
-    from ._stream_cli import check_host
+    if args.backend == "cuda":
+        from ._stream_cli import check_host
 
-    if not pipeline.supported_platform():
-        raise ValueError("--streams requires Windows or Linux x86-64")
-    check_host()
+        if not pipeline.supported_platform():
+            raise ValueError("CUDA --streams requires Windows or Linux x86-64")
+        check_host()
 
 
 def _throughput_options(args, tuning):
@@ -644,7 +656,7 @@ def _throughput_options(args, tuning):
         if getattr(args, "resume", False):
             raise ValueError("--resume requires an eligible automatic or explicit --throughput screen")
         return
-    if "SHOAL_CUDA_POSES_PER_BLOCK" in os.environ:
+    if args.backend == "cuda" and "SHOAL_CUDA_POSES_PER_BLOCK" in os.environ:
         raise ValueError("Unset SHOAL_CUDA_POSES_PER_BLOCK before using --throughput")
     if getattr(args, "list_devices", False):
         raise ValueError("--list-devices cannot run a --throughput screen")
@@ -727,7 +739,7 @@ def _check_checkpoint_folder(folder):
     """Keep unrelated output and tuning reports out of a checkpoint tree."""
     folder = folder.resolve()
     for root in (folder, *folder.parents):
-        if (root / ".shoal" / "results.sqlite").exists():
+        if any((root / ".shoal" / name).exists() for name in ("results.sqlite", "scratch.json")):
             raise ValueError(f"Throughput checkpoint in {root}. Choose a destination outside the "
                              "checkpoint directory or use --resume to continue the screen.")
 
@@ -758,7 +770,16 @@ def main(argv=None):
     try:
         requested_throughput = args.throughput
         if not tuning:
+            if args.ligand_archive is not None:
+                if args.local_scratch is None or args.ligand_dir is not None:
+                    raise ValueError("Use --ligand-archive with --local-scratch instead of --ligand-dir")
+                args.ligand_dir = args.ligand_archive
+            if args.scratch_chunk_size is not None and (
+                    args.local_scratch is None or args.scratch_chunk_size < 1):
+                raise ValueError("--scratch-chunk-size requires --local-scratch and a positive count")
             args = _schedule(args, parser)
+            if args.local_scratch is not None and (args.backend != "cuda" or not args.throughput):
+                raise ValueError("--local-scratch requires a checkpointed CUDA --throughput screen")
         _throughput_options(args, tuning)
         if not tuning and args.list_devices:
             available = devices() if args.backend == "opencl" else devices(args.backend)
@@ -815,7 +836,10 @@ def main(argv=None):
             _check_standard_output(args)
         _announce_search(args, requested_throughput=requested_throughput)
         if args.streams:
-            from ._stream_cli import screen
+            if args.local_scratch is not None:
+                from ._scratch import screen
+            else:
+                from ._stream_cli import screen
 
             return screen(args, center, size, search)
         jobs, summary = _plan_outputs(args, gnina)
