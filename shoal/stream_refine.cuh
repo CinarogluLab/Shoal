@@ -1,6 +1,12 @@
-// Rigid Vina only, up to 32 atoms and 8 torsions. One block owns eight
+// Rigid Vina only, up to 32 atoms and 8 or 12 torsions. One block owns eight
 // independent poses of one ligand. The same body is compiled for both passes.
 // The fixed grid entry requires full blocks; the generic entry accepts tails.
+// The 32x12 ligands previously ran on 48x12, which evaluates every
+// contact and compares complete energies on every step, even in throughput
+// mode. Only 32x8 uses the original reduced gradient refresh schedule.
+#if defined(SHOAL_THROUGHPUT) && MAX_TORSIONS == 8
+#define SHOAL_REUSE_GRADIENT
+#endif
 #ifdef SHOAL_GRID_PASS
 extern "C" __global__ __launch_bounds__(WIDTH * 8, 5) void relax_grid(
 #else
@@ -66,6 +72,11 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
     const bool full_block =
         ((blockIdx.x + 1) * 8 <= launch_poses && (blockIdx.x + 1) * 8 + pose_offset <= job[2]);
 #endif
+#if MAX_PARAMETERS > 16
+    // Twelve torsions plus six rigid-body parameters need 18 lanes.
+    // Keep one warp per pose for updates, including partial blocks.
+    int update_pose = warp, parameter = lane;
+#else
     // Two sets of 16 lanes per warp cover all parameters of two poses.
     int update_pose = full_block ? (warp * 2 + (lane >> 4)) : warp;
     int parameter = full_block ? ((lane & 15)) : lane;
@@ -73,6 +84,7 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
         update_pose = 0;
         parameter = 32;
     }
+#endif
     float *updates = pose_state[update_pose] + 2 * (7 + MAX_TORSIONS);
     const float4 *local_x = pose_coords[update_pose], *local_g = pose_grads[update_pose];
     uint memberships = lane < atoms ? membership[lane] : 0u;
@@ -122,12 +134,12 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
     __syncthreads();
     float3 fixed_point = lane < atoms ? base[lane].xyz() : float3(0.f);
 #endif
-#ifdef SHOAL_THROUGHPUT
+#ifdef SHOAL_REUSE_GRADIENT
     // The atom and target pose assigned to this lane are fixed throughout the pass.
     float3 prior = float3(0.f);
 #endif
     for (int step = 0; step <= iterations; ++step) {
-#ifdef SHOAL_THROUGHPUT
+#ifdef SHOAL_REUSE_GRADIENT
 #ifdef SHOAL_GRID_PASS
         const bool refresh = step % 4 == 0 || step == iterations;
 #else
@@ -174,7 +186,7 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
             float intra = 0.f;
             if (type >= 0) {
                 float4 point = pose_coords[target_pose][atom];
-#ifndef SHOAL_THROUGHPUT
+#ifndef SHOAL_REUSE_GRADIENT
                 if (exact)
                     grad = receptor_gradient(point.xyz(), type, receptor, tile_offsets, tile_atoms,
                                              origin, inverse_spacing, dims, tiles);
@@ -204,7 +216,7 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
                             grad.add_xyz(delta * (value.y / r));
                         }
                     }
-#ifdef SHOAL_THROUGHPUT
+#ifdef SHOAL_REUSE_GRADIENT
                     // Reuse only the intramolecular gradient between evaluations.
                     prior = grad.xyz() - original;
                 } else {
@@ -221,7 +233,7 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
             }
             energy = float2(gradients[lane].w, intra_energies[warp][lane]);
         }
-#ifdef SHOAL_THROUGHPUT
+#ifdef SHOAL_REUSE_GRADIENT
         // Only a complete energy can replace the saved best state.
         int improved = 0;
         if (refresh) {
@@ -260,8 +272,14 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
             for (int i = 0; i < atoms; ++i) {
                 float3 g = local_g[i].xyz();
                 float3 t = cross(local_x[i].xyz() - pivot, g);
+#if MAX_TORSIONS == 12
+                if (j < 3) grad += g[j];
+                else if (j < 6) grad += t[j - 3];
+                else if (effects & (1u << i)) grad += dot(axis, t);
+#else
                 float term = dot(axis, j < 3 ? g : t);
                 if (j < 6 || (effects & (1u << i))) grad += term;
+#endif
             }
             int slot = j / WIDTH;
             first[slot] = 0.85f * first[slot] + 0.15f * grad;
@@ -299,3 +317,4 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
         output_coords[pose * atoms + i] = float4(point, 0);
     }
 }
+#undef SHOAL_REUSE_GRADIENT

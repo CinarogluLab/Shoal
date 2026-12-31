@@ -341,7 +341,7 @@ def _draw_table(rng, starts, center, size, torsions, history, throughput=False):
 
 def _full_grid(shape, counts, limit, exact, *, chunked=False):
     """The block-cooperative grid kernel requires eight live poses per block."""
-    return (not exact and shape in ((32, 8), (48, 12))
+    return (not exact and shape in ((32, 8), (32, 12), (48, 12))
             and (max(counts) <= limit or (chunked and limit >= 8 and limit % 8 == 0))
             and all(count % 8 == 0 for count in counts))
 

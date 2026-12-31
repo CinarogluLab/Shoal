@@ -631,6 +631,11 @@ class DockingSession:
 
     def _shape_for(self, atoms, torsions):
         """Pick the smallest built kernel shape that still holds this ligand."""
+        # Only the packed, rigid CUDA stream path has a 32-atom kernel
+        # for ligands with more than eight torsions. Keep other backends
+        # and the unshaped fallback on their existing programs.
+        if self.shapes and self._stream_contacts is not None and atoms <= 32 and 8 < torsions <= 12:
+            return (32, 12)
         shapes = _SHAPES if self.shapes else _SHAPES[-1:]
         if self._flex:
             shapes += _FLEX_SHAPES

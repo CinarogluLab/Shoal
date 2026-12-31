@@ -150,7 +150,7 @@ def test_scaled_population(monkeypatch, starts, steps):
 
 def test_chunked_grid_alignment():
     """Each split needs full eight-pose blocks or the branch-safe generic kernel."""
-    for shape in ((32, 8), (48, 12)):
+    for shape in ((32, 8), (32, 12), (48, 12)):
         assert pipeline._full_grid(shape, [8192, 8192], 512, False, chunked=True)
         assert not pipeline._full_grid(shape, [8192, 8192], 513, False, chunked=True)
         assert not pipeline._full_grid(shape, [2621, 2608], 512, False, chunked=True)

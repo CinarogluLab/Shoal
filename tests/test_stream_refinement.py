@@ -9,16 +9,48 @@ import pytest
 
 from shoal import _stream_cli, cli
 from shoal._cuda_pipeline import _full_grid
-from shoal.engine import _tiles
+from shoal.engine import DockingSession, _tiles
 
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "1iep"
+
+
+def _packed_session():
+    """Exercise the real shape selector without opening a GPU device."""
+    session = DockingSession.__new__(DockingSession)
+    session.shapes = True
+    session._flex = None
+    session._stream_contacts = object()
+    return session
+
+
+def test_packed_shape_boundaries():
+    session = _packed_session()
+    assert session._shape_for(32, 8) == (32, 8)
+    for torsions in range(9, 13):
+        assert session._shape_for(27, torsions) == (32, 12)
+        assert session._shape_for(32, torsions) == (32, 12)
+        assert session._shape_for(33, torsions) == (48, 12)
+    assert session._shape_for(32, 13) == (64, 16)
+    session.shapes = False
+    assert session._shape_for(32, 12) == (128, 32)
+
+
+def test_unpacked_shape_fallback():
+    session = _packed_session()
+    session._stream_contacts = None
+    assert session._shape_for(32, 8) == (32, 8)
+    assert session._shape_for(32, 9) == (48, 12)
+    assert session._shape_for(32, 12) == (48, 12)
 
 
 @pytest.mark.parametrize(
     ("shape", "counts", "limit", "exact", "eligible"),
     [
         ((32, 8), [512, 336], 512, False, True),
+        ((32, 12), [512, 336], 512, False, True),
+        ((32, 12), [512, 335], 512, False, False),
+        ((32, 12), [48], 512, True, False),
         ((48, 12), [512], 512, False, True),
         ((64, 16), [512], 512, False, False),
         ((32, 8), [512, 335], 512, False, False),
@@ -34,23 +66,21 @@ def test_grid_dispatch(shape, counts, limit, exact, eligible):
 def test_preserve_shape_tails(monkeypatch):
     """Carry partial batches of each shape across two read boundaries."""
     jobs = [(i, i) for i in range(1031)]
+    sizes = [(32, 8), (32, 9), (33, 9)]
 
     def read(window):
-        """Use interleaved small and large ligands."""
-        return [SimpleNamespace(coords=range(25 if i % 2 else 42), axes=[]) for i, _ in window]
+        """Interleave the three shapes across both dispatch boundaries."""
+        pairs = (sizes[i % len(sizes)] for i, _ in window)
+        return [SimpleNamespace(coords=range(n), axes=range(t)) for n, t in pairs]
 
-    def shape(atoms, torsions):
-        """Model just the first two kernel capacities."""
-        return (32, 8) if atoms <= 32 else (48, 12)
-
-    session = SimpleNamespace(_shape_for=shape)
+    session = _packed_session()
     monkeypatch.setattr(_stream_cli, "host_window", read)
     with ThreadPoolExecutor(max_workers=2) as reader:
         first = reader.submit(read, jobs[:512])
         groups = list(_stream_cli._groups(session, jobs, reader, first, {}, 64))
     assert sorted(index for group in groups for _, index, _ in group) == list(range(len(jobs)))
-    assert all(len({len(lig.coords) for lig, _, _ in group}) == 1 for group in groups)
-    assert sorted(len(group) for group in groups if len(group) < 64) == [3, 4]
+    assert all(len({index % len(sizes) for _, index, _ in group}) == 1 for group in groups)
+    assert sorted(map(len, groups)) == [23, 24, 24] + [64] * 15
 
 
 def test_cuda_argument_layout():
@@ -71,7 +101,7 @@ def test_receptor_preparation():
     """Check GPU typing, tile indices and direct-contact record order against CPU references."""
     pytest.importorskip("cuda.bindings")
     from shoal import _cuda_backend as cu, _cuda_receptor as gpu
-    from shoal.engine import DockingSession, _tile_bounds
+    from shoal.engine import _tile_bounds
     from shoal.structure import read_receptor
 
     if not cli.devices("cuda"):
