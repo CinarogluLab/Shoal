@@ -506,8 +506,14 @@ class DockingSession:
         self._source = Path(__file__).with_name("docking.cl").read_text(encoding="utf-8")
         self._build_options = ["-cl-std=CL1.2"]
         self._resident = backend == "cuda"
-        # Rigid Vina CUDA batches can refine all finalists together, e.g.
-        # 16 ligands × 48 finalists. Other backends and scorers retain their limit.
+        # Use the compact projection on the OpenCL devices checked against
+        # the original kernels. Other scorers and custom Vina weights stay generic.
+        self._cl_rigid = (backend == "opencl" and scoring == "vina" and flex is None
+                          and vina_weights is None and kernel_variant != "baseline"
+                          and (self.device.vendor_id == 0x10DE or self.device.vendor == "Apple"))
+        if self._cl_rigid:
+            self._build_options.append("-DSHOAL_CL_RIGID")
+        # Rigid Vina CUDA batches can refine all finalists together.
         self._final_launch_limit = (
             _POSES_PER_LAUNCH if backend == "cuda" and scoring == "vina" and flex is None else 256
         )
@@ -904,13 +910,17 @@ class DockingSession:
                      if coordinates else None)
         metadata = self._read_buffer(np.asarray(jobs, dtype=np.int32))
 
-        # A launch covers every ligand, so apportion its pose budget across jobs.
-        limit = (self._final_launch_limit if exact else _POSES_PER_LAUNCH) // len(jobs)
+        # The largest ligand determines the shape for this whole batch.
+        shape = self._shape_for(max(job[0] for job in jobs), max(job[1] for job in jobs))
+        # Fit a standard OpenCL batch of 32 ligands × 48 finalists in one
+        # launch. Keep smaller launches for large systems and long refinements.
+        budget = self._final_launch_limit if exact else _POSES_PER_LAUNCH
+        if exact and self._cl_rigid and shape[0] <= 48 and iterations <= 64:
+            budget = 32 * 48
+        limit = budget // len(jobs)
         if limit < 1:
             raise ValueError("Too many ligands for one batched launch")
-        # One launch covers the whole batch, so it needs the batch's largest shape.
-        _, kernel = self._kernels_for(self._shape_for(max(job[0] for job in jobs),
-                                                      max(job[1] for job in jobs)))
+        _, kernel = self._kernels_for(shape)
         longest = max(job[2] for job in jobs)
         launches = []
         for offset in range(0, longest, limit):

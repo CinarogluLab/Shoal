@@ -9,6 +9,9 @@
 #define MAX_ATOMS 128
 #define MAX_TORSIONS 32
 #define MAX_PARAMETERS (6 + MAX_TORSIONS)
+#if defined(SHOAL_CL_RIGID) && MAX_ATOMS == 48
+#define SHOAL_CL_PROJECTION
+#endif
 #ifdef SHOAL_LIN_F9
 #define CUTOFF2 144.0f
 #else
@@ -1287,6 +1290,26 @@ kernel void relax(
     local float2 partial[WIDTH];
     local int improved;
 #endif
+#ifdef SHOAL_CL_PROJECTION
+    // Assign one lane to each scoring atom when possible. Keep transform,
+    // peer and reduction indices in the prepared atom order.
+    local int active_atoms[MAX_ATOMS], active_count;
+    local float intra_energy[MAX_ATOMS];
+    // Pad the atom dimension so different components access different banks.
+    local float rigid[6][MAX_ATOMS + 1];
+    if (lane == 0) {
+        int n = 0;
+        for (int i = 0; i < atoms; ++i)
+            if (base[i].w >= 0.0f) active_atoms[n++] = i;
+        active_count = n;
+    }
+    // Initialize skipped atoms once. The first loop barrier publishes this layout.
+    for (int i = lane; i < atoms; i += WIDTH) {
+        gradients[i] = (float4)(0);
+        intra_energy[i] = 0.0f;
+        for (int j = 0; j < 6; ++j) rigid[j][i] = 0.0f;
+    }
+#endif
     float2 best_value = (float2)(INFINITY);
 #if MAX_PARAMETERS > 2 * WIDTH
     float4 first = (float4)(0), second = (float4)(0);
@@ -1355,7 +1378,12 @@ kernel void relax(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         float2 energy = (float2)(0);
+#ifdef SHOAL_CL_PROJECTION
+        for (int slot = lane; slot < active_count; slot += WIDTH) {
+            int i = active_atoms[slot];
+#else
         for (int i = lane; i < atoms; i += WIDTH) {
+#endif
             float4 point = positions[i];
 #ifdef SHOAL_PAIR_MASKS
             int type = type_self;
@@ -1406,7 +1434,9 @@ kernel void relax(
                                            receptor, receptor_sites, tile_offsets, tile_atoms,
                                            origin, inverse_spacing, dims, tiles);
 #endif
+#ifndef SHOAL_CL_PROJECTION
                 energy.x += grad.w;
+#endif
 #ifdef SHOAL_FLEX
                 }
 #endif
@@ -1458,10 +1488,30 @@ kernel void relax(
                         grad.xyz += delta * (value.y / r);
                     }
                 }
+#ifdef SHOAL_CL_PROJECTION
+                intra_energy[i] = 0.5f * intra;
+#else
                 energy.y += 0.5f * intra;
+#endif
             }
             gradients[i] = grad;
+#ifdef SHOAL_CL_PROJECTION
+            // Compute torque once while this atom's gradient is available.
+            float3 torque = cross(point.xyz - vload3(0, p), grad.xyz);
+            rigid[0][i] = grad.x;
+            rigid[1][i] = grad.y;
+            rigid[2][i] = grad.z;
+            rigid[3][i] = torque.x;
+            rigid[4][i] = torque.y;
+            rigid[5][i] = torque.z;
+#endif
         }
+#ifdef SHOAL_CL_PROJECTION
+        // Restore the original lane sums, including the upper 16 atom slots.
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int i = lane; i < atoms; i += WIDTH)
+            energy += (float2)(gradients[i].w, intra_energy[i]);
+#endif
 #ifdef SHOAL_CHI
         int chi_start = chi_bounds[0], chi_count = chi_bounds[1];
         for (int k = lane; k < chi_count; k += WIDTH) {
@@ -1496,7 +1546,9 @@ kernel void relax(
         }
         if (step == iterations) break;
 
+#ifndef SHOAL_CL_PROJECTION
         float3 translation = vload3(0, p);
+#endif
         float decay = (float)(iterations - step) / iterations;
         float scale = rate * (0.035f + 0.965f * decay * decay);
         // One lane per DoF projects the Cartesian energy gradients onto the
@@ -1521,6 +1573,11 @@ kernel void relax(
                 else if (membership[i] & (1u << ((j - 6) & 31))) grad += dot(axis, t);
             }
 #else
+#ifdef SHOAL_CL_PROJECTION
+            if (j < 6) {
+#pragma unroll 4
+                for (int i = 0; i < atoms; ++i) grad += rigid[j][i];
+#else
             if (j < 3) {
                 for (int i = 0; i < ligand_atoms; ++i) grad += gradients[i][j];
             } else if (j < 6) {
@@ -1528,6 +1585,7 @@ kernel void relax(
                     float3 torque = cross(positions[i].xyz - translation, gradients[i].xyz);
                     grad += torque[j - 3];
                 }
+#endif
             } else {
                 int bond = j - 6;
                 int2 ends = axes[bond];
