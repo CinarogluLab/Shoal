@@ -138,6 +138,11 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
     // order and writes its results back into the original reduction slot.
     __shared__ uint atom_masks[4][32];
     __shared__ float intra_energies[8][pitch];
+#if MAX_ATOMS == 40
+    // Group the six scalar rigid derivatives by component, pose, atom.
+    // A stride of 8*33 staggers the three eight-lane reads by eight banks.
+    __shared__ float rigid[6][8][pitch];
+#endif
     int atom = lane, type = type_self;
     uint peer_mask = peer_bits, hydrophobic_mask = hyd_mask, hbond_mask = hb_mask;
     if (full_block) {
@@ -260,6 +265,18 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
                     grad.add_xyz(prior);
                 }
 #endif
+#if MAX_ATOMS == 40
+                // Produce the six rigid derivatives while this atom's gradient is live.
+                // Reductions below still visit scoring atoms in their original order.
+                float3 p0 = vload3(0, pose_state[target_pose]);
+                float3 torque = cross(point.xyz() - p0, grad.xyz());
+                rigid[0][target_pose][atom] = grad.x;
+                rigid[1][target_pose][atom] = grad.y;
+                rigid[2][target_pose][atom] = grad.z;
+                rigid[3][target_pose][atom] = torque.x;
+                rigid[4][target_pose][atom] = torque.y;
+                rigid[5][target_pose][atom] = torque.z;
+#endif
             }
             pose_grads[target_pose][atom] = grad;
             intra_energies[target_pose][atom] = 0.5f * intra;
@@ -300,7 +317,9 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
         }
         if (step == iterations) break;
 
+#if MAX_ATOMS != 40
         float3 translation = vload3(0, pose_state[update_pose]);
+#endif
         float decay = (float)(iterations - step) / iterations;
         float scale = rate * (0.035f + 0.965f * decay * decay);
         // One lane per DoF projects the Cartesian energy gradients onto the
@@ -326,11 +345,16 @@ extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
             }
 #else
             if (j < 6) {
+#if MAX_ATOMS == 40
+#pragma unroll 4
+                for (int i = 0; i < count; ++i) grad += rigid[j][update_pose][i];
+#else
                 for (int i = 0; i < count; ++i) {
                     float3 g = local_g[i].xyz();
                     if (j >= 3) g = cross(local_x[i].xyz() - translation, g);
                     grad += g[j < 3 ? j : j - 3];
                 }
+#endif
             } else {
                 int2 ends = axes[j - 6];
 #if MAX_ATOMS == 40

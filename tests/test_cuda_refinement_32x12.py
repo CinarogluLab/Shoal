@@ -65,6 +65,9 @@ class TestPackedRefinement(TestCase):
                 cases = [(n, t, None) for n, t in sizes]
                 cases.extend([(33, 0, 32), (34, 5, 31), (37, 8, 29), (40, 9, 31),
                               (40, 12, 32), (40, 12, 33), (41, 12, 32)])
+                # Vary the reduction tail and current torque across all eight
+                # poses and partially filled blocks of the wide specialization.
+                cases.extend((40, t, n) for t in (0, 8, 11) for n in (26, 27, 28, 29, 30, 31, 32))
                 for n, t, scoring in cases:
                     ligand = _chain(n, t, scoring)
                     buffers, peers = lane._geometry_buffers([ligand])
