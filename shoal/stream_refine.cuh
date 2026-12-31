@@ -9,7 +9,7 @@
 #define SHOAL_REUSE_GRADIENT
 #endif
 #ifdef SHOAL_GRID_PASS
-extern "C" __global__ __launch_bounds__(WIDTH * 8, 6) void relax_grid(
+extern "C" __global__ __launch_bounds__(WIDTH * 8, 5) void relax_grid(
 #else
 extern "C" __global__ __launch_bounds__(WIDTH * 8) void relax_batch(
 #endif
