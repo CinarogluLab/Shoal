@@ -1,4 +1,4 @@
-"""Check packed 32-atom grid and direct refinement, including partial blocks."""
+"""Check packed 32- and 48-atom grid and direct refinement, including partial blocks."""
 
 from contextlib import ExitStack
 from pathlib import Path
@@ -45,18 +45,21 @@ class TestPackedRefinement(TestCase):
             with ExitStack() as resources, ExitStack() as drains:
                 stream = _Stream(session, 32 << 20, 1, resources, drains)
                 lane = _Lane(session, stream, {}, search, 42, throughput=throughput)
-                for t in range(13):
-                    ligand = _chain(32 if t % 2 == 0 else 27, t)
+                sizes = [(32 if t % 2 == 0 else 27, t) for t in range(13)]
+                # Span both peer-mask words, including the last bit at atom 47.
+                sizes.extend([(33, 0), (34, 5), (37, 8), (40, 9), (48, 12)])
+                for n, t in sizes:
+                    ligand = _chain(n, t)
                     buffers, peers = lane._geometry_buffers([ligand])
                     # Aligned grid, grid with a tail, and both final refinement cases.
                     for count, exact in [(16, False), (13, False), (16, True), (13, True)]:
-                        with self.subTest(throughput=throughput, torsions=t, count=count, exact=exact):
+                        with self.subTest(fast=throughput, atoms=n, t=t, count=count, exact=exact):
                             self.compare_pass(lane, ligand, buffers, peers, count, exact)
 
     def compare_pass(self, lane, ligand, buffers, peers, count, exact):
         n, t = len(ligand.coords), len(ligand.axes)
         initial = lane._starts([7 + t], [count])
-        shape = (32, 8 if t <= 8 else 12)
+        shape = (32, 8 if t <= 8 else 12) if n <= 32 else (48, 12)
         self.assertEqual(lane._shape_for(n, t), shape)
 
         def run(target, poses):
@@ -75,7 +78,9 @@ class TestPackedRefinement(TestCase):
         # The 32x8 throughput schedule reuses gradients. For that schedule
         # compare the direct pass to a warp-local tail, and the aligned
         # grid pass to its generic implementation on the same initial states.
-        if lane._throughput and t <= 8 and exact:
+        if n > 32:
+            expected = run((64, 16), count)
+        elif lane._throughput and t <= 8 and exact:
             expected = run(shape, 7)
         elif lane._throughput and t <= 8 and count % 8 == 0:
             with patch("shoal._cuda_pipeline._full_grid", return_value=False):

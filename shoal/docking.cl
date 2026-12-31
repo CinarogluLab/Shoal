@@ -187,10 +187,12 @@ inline float2 contact(float r, int t1, int t2) {
 
 #if defined(SHOAL_CUDA_PIPELINE) && MAX_ATOMS <= WIDTH
 #define SHOAL_PAIR_MASKS
+#elif defined(SHOAL_PACKED_CONTACTS) && MAX_ATOMS == 48
+#define SHOAL_WIDE_MASKS
 #endif
 #if defined(SHOAL_PAIR_MASKS) || defined(SHOAL_PACKED_CONTACTS)
-// In this rigid Vina specialization every atom owns a lane. Cache the radii
-// and contact predicates once per pose, keeping contact()'s arithmetic order.
+// Rigid Vina can pack radii and contact flags in advance. Keep the
+// arithmetic order used by contact().
 inline float2 pair_meta(float r, float ri, float rj, int hyd, int hb) {
     float d = r - ri - rj;
     float overlap = fmin(d, 0.0f);
@@ -1284,6 +1286,24 @@ kernel void relax(
     uint a_mask = __ballot_sync(0xffffffffu, acceptor(type_self));
     hyd_mask = hydrophobic(type_self) ? hyd_mask : 0u;
     uint hb_mask = (donor(type_self) ? a_mask : 0u) | (acceptor(type_self) ? d_mask : 0u);
+#elif defined(SHOAL_WIDE_MASKS)
+    // A 48-atom pose can assign a second atom to lanes 0-15. Build each
+    // lane's two peer sets once. Bit order preserves the prepared peer order.
+    ulong peer_lo = 0, peer_hi = 0;
+    for (int i = lane; i < atoms; i += WIDTH) {
+        ulong mask = 0;
+        for (int k = peer_offsets[i]; k < peer_offsets[i + 1]; ++k)
+            mask |= 1ULL << peers[k];
+        if (i < WIDTH) peer_lo = mask;
+        else peer_hi = mask;
+    }
+    ulong hyd_types = 0, donor_types = 0, acceptor_types = 0;
+    for (int j = 0; j < MAX_ATOMS; j += WIDTH) {
+        int type = lane + j < atoms ? (int)base[lane + j].w : -1;
+        hyd_types |= (ulong)__ballot_sync(0xffffffffu, hydrophobic(type)) << j;
+        donor_types |= (ulong)__ballot_sync(0xffffffffu, donor(type)) << j;
+        acceptor_types |= (ulong)__ballot_sync(0xffffffffu, acceptor(type)) << j;
+    }
 #endif
     for (int step = 0; step <= iterations; ++step) {
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -1304,6 +1324,9 @@ kernel void relax(
             );
 #ifdef SHOAL_PAIR_MASKS
             positions[i] = (float4)(point, radius_self);
+#elif defined(SHOAL_WIDE_MASKS)
+            int type = (int)base[i].w;
+            positions[i] = (float4)(point, type >= 0 ? RADII[type] : 0.0f);
 #else
             positions[i] = (float4)(point, base[i].w);
 #endif
@@ -1314,6 +1337,8 @@ kernel void relax(
             float4 point = positions[i];
 #ifdef SHOAL_PAIR_MASKS
             int type = type_self;
+#elif defined(SHOAL_WIDE_MASKS)
+            int type = (int)base[i].w;
 #else
             int type = (int)point.w;
 #endif
@@ -1367,6 +1392,11 @@ kernel void relax(
 #ifdef SHOAL_PAIR_MASKS
                 for (uint todo = peer_bits; todo; todo &= todo - 1) {
                     int peer = __ffs(todo) - 1;
+#elif defined(SHOAL_WIDE_MASKS)
+                ulong hyd = hydrophobic(type) ? hyd_types : 0;
+                ulong hb = (donor(type) ? acceptor_types : 0) | (acceptor(type) ? donor_types : 0);
+                for (ulong todo = i < WIDTH ? peer_lo : peer_hi; todo; todo &= todo - 1) {
+                    int peer = __ffsll(todo) - 1;
 #else
                 for (int k = peer_offsets[i]; k < peer_offsets[i + 1]; ++k) {
                     int peer = peers[k];
@@ -1381,6 +1411,9 @@ kernel void relax(
 #elif defined(SHOAL_PAIR_MASKS)
                         uint bit = 1u << peer;
                         float2 value = pair_meta(r, radius_self, other.w, hyd_mask & bit, hb_mask & bit);
+#elif defined(SHOAL_WIDE_MASKS)
+                        ulong bit = 1ULL << peer;
+                        float2 value = pair_meta(r, point.w, other.w, (hyd & bit) != 0, (hb & bit) != 0);
 #elif defined(SHOAL_LIN_F9)
 #ifdef SHOAL_FLEX
                         int cross_pair = (i < ligand_atoms) != (peer < ligand_atoms);
