@@ -2,7 +2,7 @@
 
 Shoal docks prepared small molecules into protein binding sites on a GPU. It supports single-ligand docking, library screening, and flexible receptor side chains. The default scoring function is Vina. Shoal uses OpenCL by default and supports [experimental CUDA docking](#experimental-cuda-backend) on NVIDIA GPUs.
 
-[First docking job](#run-your-first-docking-job) · [Screen a library](#screen-a-ligand-library) · [Save the top poses](#save-the-top-poses) · [Maximize GPU throughput](#maximize-gpu-throughput) · [Resume a CUDA screen](#checkpoint-a-cuda-screen) · [Scoring functions](#choose-a-scoring-function) · [Flexible docking](#dock-with-flexible-receptor-side-chains)
+[First docking job](#run-your-first-docking-job) · [Screen a library](#screen-a-ligand-library) · [Save the top poses](#save-the-top-poses) · [Maximize GPU throughput](#maximize-gpu-throughput) · [Local scratch](#stage-a-screen-on-local-scratch) · [Resume a CUDA screen](#checkpoint-a-cuda-screen) · [Scoring functions](#choose-a-scoring-function) · [Flexible docking](#dock-with-flexible-receptor-side-chains)
 
 ## Quick start for CUDA screening
 
@@ -180,7 +180,7 @@ Use a rigid receptor, default Vina weights and fixed refinement. Leave rounds, f
 
 Use `--ligand-dir ligands` in both commands below. The first run creates the index. Subsequent runs reuse it as long as the filenames match. Shoal checks file types while listing the directory and resolves the output folder once for the whole screen.
 
-Throughput requires a ligand directory. An automatically cached directory index works with this mode. A user-supplied `--ligand-index` file requires standard search.
+Use a ligand directory for throughput tuning. For screening, [local scratch](#stage-a-screen-on-local-scratch) also accepts a ZIP. An automatically cached directory index works with this mode. A user-supplied `--ligand-index` file requires standard search.
 
 Shoal stores indexes under `~/.cache/shoal/ligands/`. Set `SHOAL_INDEX_CACHE` to choose another directory, for example on local storage on a compute node. If the cache is unavailable, Shoal still screens the library. You can safely delete the cache between runs.
 
@@ -250,11 +250,30 @@ Resume with the same Shoal build that started the screen. On Windows, Shoal reco
 
 On completion, open `screen-1iep/scores.csv` and follow each `pose_path` to the individual PDBQT in a `part-*` subdirectory. See the [two-ligand example, input requirements and recovery instructions](docs/throughput.md).
 
+### Stage a screen on local scratch
+
+If a cluster stores ligands on Lustre or another shared filesystem, opening thousands of small files can leave the GPU waiting. Use `--local-scratch DIR` to run a checkpointed CUDA screen on the compute node and send compressed results back to `--out-dir`. If the inputs and outputs are already on a fast local drive, ordinary screening avoids the extra copies.
+
+**Use a source build with this feature.** Check `shoal --help` for `--local-scratch` and rebuild the native reader with `python scripts/build_cuda_host.py` after updating. The v1.3.0 binaries predate this option. First [tune the GPU](#maximize-gpu-throughput) on a local, representative ligand directory. Replace the example stream count and batch cap with the pilot's recommendation.
+
+```sh
+shoal --backend cuda --device 0 --throughput --warp-reduce \
+  --receptor receptor.pdbqt --config box.txt \
+  --ligand-archive /scratch_space/ligands.zip \
+  --local-scratch /scratch_local --out-dir /scratch_space/screen-01 \
+  --starts 512 --steps 60 --num-modes 1 --seed 42 --workers 1 --streams 8 --batch 64
+```
+
+- **Inputs.** Use a flat ZIP of distinct prepared `.pdbqt` files (stored or deflated, up to 1 MiB each, no folders, links or encryption). [Pack the library once](docs/throughput.md#pack-a-large-library) when preparing it. Alternatively use `--ligand-dir /scratch_space/ligands` instead of `--ligand-archive`. This still reads each shared input once. Keep the receptor separate.
+- **Storage.** Use a writable job-local SSD with space for three chunks, their checkpoints and archives. Shoal packs each chunk into a local file, stages one ahead and overlaps docking with ZIP compression and transfer. Each chunk holds up to 10,000 ligands by default. Set `--scratch-chunk-size N` to change the transfer interval in ligands independently of the GPU batch cap. Use a fresh output directory on persistent storage that supports file locking and exclusive file publication. Give each job a separate output directory.
+- **Results.** Each verified `part-000000.zip`, `part-000001.zip`, … contains poses, `scores.csv` and input checksums. The combined `scores.csv` appears after all chunks finish. A path such as `screen-01/part-000000.zip!/poses/L1_out.pdbqt` identifies a member inside a ZIP. [Read archived poses directly](docs/throughput.md#read-archived-poses) or extract the relevant ZIP. Ordinary screens still write individual files.
+- **Recovery.** Append `--resume` to the original command and keep the shared output folder, including `.shoal/`, intact. Surviving local checkpoints recover committed batches. If the node is lost, point `--local-scratch` at fresh storage. Shoal verifies published ZIPs and their inputs, then recomputes any unpublished work. Smaller chunks reduce potential recomputation. Shoal cleans its own completed scratch data after verifying the transfer.
+
 ### Practical tips for large screens
 
 - **Confirm the recommendation.** Time the top configurations on a larger sample with the same output settings. Compare completed ligands per second and check `scores.csv` for failures. If two settings perform similarly, choose the one that uses less memory.
 - **Keep the GPU fed.** Run one library command per receptor instead of launching Shoal per ligand. Use fast local storage for inputs and poses when possible. A single process can reuse its receptor grids across all batches.
-- **Scale across GPUs.** Split the library into disjoint subsets. For `--throughput`, put each subset in a separate ligand directory. Run one command per GPU with its own `--device`, inputs and output directory. Reuse a pilot on equivalent machines.
+- **Scale across GPUs.** Split the library into disjoint subsets. Give each subset its own ligand directory or input ZIP. Run one command per GPU with its own `--device`, inputs and output directory. Reuse a pilot on equivalent machines.
 - **Retune when the workload changes.** Repeat the pilot after changing starts, steps, scoring, output modes, refinement, backend or Shoal version, or after substantial changes to the GPU, host, storage, receptor or library.
 - **Using a flexible receptor, another scoring function or multiple output poses?** Omit `--throughput`, `--resume` and `--streams` and tune conventional workers with your actual search options. The same approach works with OpenCL.
 

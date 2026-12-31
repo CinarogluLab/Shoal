@@ -2,6 +2,8 @@
 
 An eligible [CUDA library screen](../README.md#quick-start-for-cuda-screening) selects throughput automatically. Look for `Automatically selected --throughput` even with `--quiet`. The search can change poses and scores even at the same seed. Use `--standard` to preserve the [standard search](cuda-refinement.md) with or without streams. Only throughput supports `--resume`.
 
+For Lustre or other shared filesystems, see [local scratch](../README.md#stage-a-screen-on-local-scratch). The ordinary checkpoint instructions below assume loose PDBQT files. Scratch runs keep SQLite on the compute node and publish verified output ZIPs.
+
 ## Set up Shoal
 
 For 128 starts and 60 steps, use [v1.3.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.3.0) or later. Throughput at 1,024 starts and 60 steps requires v1.2.0 or later. Finish existing screens with the version you used to start them.
@@ -155,3 +157,37 @@ shoal --throughput --backend cuda --device 0 --warp-reduce --receptor examples/1
 
 See [how the searches differ](cuda-refinement.md#what-throughput-changes)
 before comparing pose recovery or screening quality across modes.
+
+## Pack a large library
+
+Build the input ZIP once when preparing a library. Use a separate ZIP per GPU assignment. The following code avoids command-line length limits and refuses to overwrite an existing archive. Keep the resulting archive unchanged for the entire screen.
+
+```python
+from pathlib import Path
+from zipfile import ZipFile, ZIP_DEFLATED
+
+with ZipFile("ligands.zip", "x", ZIP_DEFLATED, compresslevel=1) as archive:
+    for ligand in sorted(Path("ligands").glob("*.pdbqt")):
+        if ligand.is_file() and not ligand.is_symlink():
+            archive.write(ligand, arcname=ligand.name)
+```
+
+Only screening accepts `--ligand-archive`. Tune with a representative local `--ligand-dir`. Select the same search settings, then time the full scratch command through verified output on the target filesystem. Record input packaging separately if it is part of your workflow. Chunking bounds the amount of local ligand and pose data. The library filename list or ZIP index still uses memory proportional to the file count.
+
+## Read archived poses
+
+Open the combined score report from the original launch directory. Each archive also has its own score report for early inspection. The same `!/` convention applies to the ligand column when the input is a ZIP.
+
+```python
+import csv
+from zipfile import ZipFile
+
+with open("/scratch_space/screen-01/scores.csv", encoding="utf-8", newline="") as scores:
+    best = min(csv.DictReader(scores), key=lambda row: float(row["best_score"]))
+path, member = best["pose_path"].rsplit("!/", 1)
+with ZipFile(path) as archive:
+    pose = archive.read(member)
+print(best["ligand"], best["best_score"], len(pose))
+```
+
+For local scratch on Linux, the shared filesystem needs working file locks and hard links within the output directory. Only run one job at a time per output directory. On interruption keep both the shared output and the local job directory if available. Never move a live SQLite database between nodes. A job on another node can resume from verified ZIPs without the original scratch directory. Do not reuse another build's checkpoints.

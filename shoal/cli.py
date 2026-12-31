@@ -122,6 +122,13 @@ def _parser(*, tuning=False):
     inputs.add_argument("--size", nargs=3, type=float, metavar=("X", "Y", "Z"), help="box dimensions in Å")
     inputs.add_argument("--spacing", type=float, help="receptor-based map spacing in Å (default: 0.375)")
     if not tuning:
+        inputs.add_argument("--local-scratch", type=Path, metavar="DIR",
+                            help="stage throughput chunks on this node-local disk, then publish "
+                                 "verified pose ZIPs and scores.csv in --out-dir")
+        inputs.add_argument("--ligand-archive", type=Path, metavar="FILE.zip",
+                            help="flat ZIP of prepared PDBQTs instead of --ligand-dir with --local-scratch")
+        inputs.add_argument("--scratch-chunk-size", type=int, metavar="N",
+                            help="ligands per recoverable output ZIP with --local-scratch (default 10000)")
         outputs = inputs.add_mutually_exclusive_group()
         outputs.add_argument("--out", type=Path, help="output PDBQT for one ligand")
         outputs.add_argument("--out-dir", type=Path,
@@ -152,10 +159,10 @@ def _parser(*, tuning=False):
                            "use a different, checkpointed throughput search.")
     mode.add_argument("--throughput", action="store_true",
                       help="require throughput search at a supported fixed budget with --backend cuda "
-                           "--warp-reduce --num-modes 1 --ligand-dir. "
+                           "--warp-reduce --num-modes 1 and a prepared library. "
                            + ("Tune only positive CUDA stream counts." if tuning else
                               "Requires positive --streams and a fresh --out-dir or --resume. "
-                              "Writes individual poses and scores.csv."))
+                              "Writes scores.csv and poses (ZIPs with --local-scratch)."))
     defaults = Search()
     search.add_argument("--starts", type=int, default=defaults.starts,
                         help="initial poses per ligand (default: %(default)s)")
@@ -727,7 +734,7 @@ def _check_checkpoint_folder(folder):
     """Keep unrelated output and tuning reports out of a checkpoint tree."""
     folder = folder.resolve()
     for root in (folder, *folder.parents):
-        if (root / ".shoal" / "results.sqlite").exists():
+        if any((root / ".shoal" / name).exists() for name in ("results.sqlite", "scratch.json")):
             raise ValueError(f"Throughput checkpoint in {root}. Choose a destination outside the "
                              "checkpoint directory or use --resume to continue the screen.")
 
@@ -758,7 +765,16 @@ def main(argv=None):
     try:
         requested_throughput = args.throughput
         if not tuning:
+            if args.ligand_archive is not None:
+                if args.local_scratch is None or args.ligand_dir is not None:
+                    raise ValueError("Use --ligand-archive with --local-scratch instead of --ligand-dir")
+                args.ligand_dir = args.ligand_archive
+            if args.scratch_chunk_size is not None and (
+                    args.local_scratch is None or args.scratch_chunk_size < 1):
+                raise ValueError("--scratch-chunk-size requires --local-scratch and a positive count")
             args = _schedule(args, parser)
+            if args.local_scratch is not None and not args.throughput:
+                raise ValueError("--local-scratch requires a checkpointed CUDA --throughput screen")
         _throughput_options(args, tuning)
         if not tuning and args.list_devices:
             available = devices() if args.backend == "opencl" else devices(args.backend)
@@ -815,7 +831,10 @@ def main(argv=None):
             _check_standard_output(args)
         _announce_search(args, requested_throughput=requested_throughput)
         if args.streams:
-            from ._stream_cli import screen
+            if args.local_scratch is not None:
+                from ._scratch import screen
+            else:
+                from ._stream_cli import screen
 
             return screen(args, center, size, search)
         jobs, summary = _plan_outputs(args, gnina)
