@@ -4,7 +4,7 @@ Shoal is available under [GNU GPLv3](LICENSE) with an [additional permission for
 
 ## Source and build instructions
 
-Download the source archive for the same version from [Shoal releases](https://github.com/QuantumAI4Bio/Shoal/releases). Each release starting with v1.4.1 includes a source archive with the Python code, native C++ sources, GPU kernels, build scripts, tests and release workflow. Follow **Build your own binaries** in the README. In a native bundle, see `licenses/inventory.json` for the matching release URL, Python and package versions and native file list.
+Download the source archive for the same version from [Shoal releases](https://github.com/QuantumAI4Bio/Shoal/releases). Each release starting with v1.4.1 includes a source archive with the Python code, native C++ sources, GPU kernels, build scripts, tests and release workflow. Follow [Package an executable](README.md#package-an-executable) in the README. In a native bundle, see `licenses/inventory.json` for the matching release URL, Python and package versions and native file list.
 
 ## Python and numerical libraries
 

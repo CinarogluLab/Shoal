@@ -66,7 +66,8 @@ def copy_distribution(name, destination):
 def check_payload(bundle):
     """Reject unexpected copyleft libraries, test packages and NVIDIA runtimes."""
     forbidden = re.compile(
-        r"^(?:lib)?(?:readline|history|quadmath|gfortran|nvrtc|nvcuda|cuda(?:rt)?[.-]|nvidia|"
+        r"^(?:lib)?(?:readline|history|quadmath|gfortran|nvrtc|nvcuda|nvidia|"
+        r"cuda(?:$|[.-]|rt(?:64)?[_.-]|_bindings|_pathfinder)|"
         r"stdc\+\+|gcc_s|ocl_icd_wrapper_apple|_?pytest(?:[.-]|$))", re.I)
     bad = [str(p.relative_to(bundle)) for p in (bundle / "_internal").rglob("*")
            if forbidden.match(p.name)]

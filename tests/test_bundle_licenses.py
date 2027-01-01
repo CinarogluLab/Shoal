@@ -22,7 +22,8 @@ class ReleaseNoticeTests(TestCase):
             for filename in ("libreadline.so.8", "readline.cpython-312-darwin.so",
                              "libhistory.8.3.dylib", "libquadmath.0.dylib", "libgfortran.so.5",
                              "libnvrtc.so.12", "nvrtc64_120_0.dll", "nvcuda.dll",
-                             "libcuda.so.1", "libcudart.so.12", "pytest", "_pytest"):
+                             "libcuda.so.1", "libcudart.so.12", "cudart64_12.dll",
+                             "cuda_bindings-12.9.6.dist-info", "pytest", "_pytest"):
                 with self.subTest(filename=filename):
                     path = native / filename
                     path.touch()
