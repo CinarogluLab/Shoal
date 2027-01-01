@@ -52,6 +52,10 @@ jobs:
           python -m pip install .
           python -m pytest -q
           python scripts/build_native.py --output-root dist --archive
+      - name: Verify source packaging from a subdirectory
+        if: runner.os == 'Linux'
+        working-directory: dist
+        run: python ../scripts/release_source.py
       - name: Verify native Apple framework links
         if: runner.os == 'macOS'
         run: |
@@ -97,7 +101,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           test "$RELEASE_TAG" = "v$(PYTHONPATH=.. python3 -c 'import shoal; print(shoal.__version__)')"
-          git archive --format=tar.gz --prefix="Shoal-$RELEASE_TAG/" -o "shoal-source-$RELEASE_TAG.tar.gz" HEAD
+          python3 ../scripts/release_source.py
           sha256sum shoal-* > SHA256SUMS.txt
           gh release create "$RELEASE_TAG" shoal-* SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "Shoal $RELEASE_TAG" \
