@@ -25,7 +25,7 @@ native helper. You can skip the source build.
 
 ### Build from source
 
-Use this checkout or extract the v1.4.0 source archive. In the directory containing `pyproject.toml`,
+Use this checkout or extract the v1.4.1 source archive. In the directory containing `pyproject.toml`,
 activate a Python 3.10+ virtual environment. Use MSVC x64 and the Windows SDK
 on Windows, or g++ 11 or newer and the [OpenCL loader](linux-streams.md#build-and-check-the-cpu-host)
 on Linux. The helper builds without `nvcc`.

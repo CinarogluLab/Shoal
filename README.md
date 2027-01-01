@@ -6,7 +6,7 @@ Shoal docks prepared small molecules into protein binding sites on a GPU. It sup
 
 ## Quick start for CUDA screening
 
-Shoal 1.4.0 automatically groups compatible ligands for compact CUDA kernels and sizes the remaining kernels by atom and torsion counts. These optimizations need no extra flags. On shared filesystems, [node-local scratch](#stage-a-screen-on-local-scratch) can reduce small-file traffic. For Apple silicon and other OpenCL devices, see [OpenCL queues](#screen-with-opencl-queues).
+Shoal 1.4.1 automatically groups compatible ligands for compact CUDA kernels and sizes the remaining kernels by atom and torsion counts. These optimizations need no extra flags. On shared filesystems, [node-local scratch](#stage-a-screen-on-local-scratch) can reduce small-file traffic. For Apple silicon and other OpenCL devices, see [OpenCL queues](#screen-with-opencl-queues).
 
 **Working with a coding agent?** Point it to the [Shoal throughput skill](.agents/skills/shoal-throughput/SKILL.md) to tune a 512-start, 60-step CUDA screen on your GPU. [Copy an example prompt](#tune-with-an-agent).
 
@@ -53,7 +53,7 @@ Check the search on the `Recommended:` line. Copy its flags into a new screen wi
 
 ## Install
 
-Choose a precompiled archive from [Shoal v1.4.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.4.0) or [install from source](#build-from-source). All four bundles support OpenCL. The Windows and Linux x86-64 bundles include the CUDA stream helper and tuner. **Bundle users can skip compilation.** For CUDA, [run `install-cuda` once](#1-set-up-cuda).
+Choose a precompiled archive from [Shoal v1.4.1](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.4.1) or [install from source](#build-from-source). All four bundles support OpenCL. The Windows and Linux x86-64 bundles include the CUDA stream helper and tuner. **Bundle users can skip compilation.** For CUDA, [run `install-cuda` once](#1-set-up-cuda).
 
 | Platform | Release archive |
 | --- | --- |
@@ -62,7 +62,7 @@ Choose a precompiled archive from [Shoal v1.4.0](https://github.com/QuantumAI4Bi
 | macOS Apple Silicon | `shoal-macos-arm64.tar.gz` |
 | macOS Intel | `shoal-macos-x86_64.tar.gz` |
 
-Extract the entire archive and open a terminal in the extracted `shoal/` directory. Keep `_internal/` beside the executable. OpenCL docking on Windows and Linux needs a GPU driver with OpenCL support. The Linux bundles require glibc 2.35 or newer. OpenCL docking on Linux also needs a vendor OpenCL ICD. The macOS bundles use Apple's OpenCL framework.
+Extract the entire archive and open a terminal in the extracted `shoal/` directory. Keep `_internal/` beside the executable. OpenCL docking on Windows and Linux needs a GPU driver with OpenCL support. Linux requires glibc 2.35 or newer and the system GCC and C++ runtime libraries (on Ubuntu, `libgcc-s1` and `libstdc++6`). OpenCL docking on Linux also needs a vendor OpenCL ICD. The macOS bundles require macOS 14 or newer and use Apple's OpenCL and Accelerate frameworks.
 
 ### Run your first docking job
 
@@ -140,7 +140,7 @@ For your library, replace `--ligand examples/1iep/ligand.pdbqt examples/p69.pdbq
 
 ## Screen with OpenCL queues
 
-Use a v1.4.0 bundle or a source installation on a GPU that supports OpenCL 1.2 and workgroups of 256 threads. In the examples below, replace `shoal` with `.\shoal.exe` on Windows or `./shoal` on Linux and macOS when running from a bundle. You can run multiple command queues in one process on Apple silicon and NVIDIA GPUs. All queues share receptor maps. Each queue has separate pose buffers. The optional native input helper is used when available.
+Use a v1.4.1 bundle or a source installation on a GPU that supports OpenCL 1.2 and workgroups of 256 threads. In the examples below, replace `shoal` with `.\shoal.exe` on Windows or `./shoal` on Linux and macOS when running from a bundle. You can run multiple command queues in one process on Apple silicon and NVIDIA GPUs. All queues share receptor maps. Each queue has separate pose buffers. The optional native input helper is used when available.
 
 **Preserve the standard search.** For a rigid Vina screen with one output pose, start with four queues and batches of 64. Use the same GPU, seed, inputs, search settings and energy reduction as the original run.
 
@@ -182,14 +182,14 @@ The skill uses `--throughput` and the automatic directory index. It sweeps **1â€
 
 Use an NVIDIA driver compatible with CUDA 12.9 on Windows or Linux x86-64. Select the GPU number printed by `shoal --backend cuda --list-devices`. The examples below use device 0.
 
-**Precompiled v1.4.0 bundle.** Open a terminal in the extracted `shoal/` directory and run the commands for your platform. The first command downloads the CUDA runtime into `cuda-runtime/`. Use `.\shoal.exe` on Windows or `./shoal` on Linux wherever the examples below use `shoal`.
+**Precompiled v1.4.1 bundle.** Open a terminal in the extracted `shoal/` directory and run the commands for your platform. The first command downloads the CUDA runtime into `cuda-runtime/`. Use `.\shoal.exe` on Windows or `./shoal` on Linux wherever the examples below use `shoal`.
 
 | Platform | One-time setup | Check the GPU |
 | --- | --- | --- |
 | Windows PowerShell | `.\shoal.exe install-cuda` | `.\shoal.exe --backend cuda --list-devices` |
 | Linux | `./shoal install-cuda` | `./shoal --backend cuda --list-devices` |
 
-**Source installation.** Use this checkout or extract the [v1.4.0 source archive](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.4.0). Open the root directory and activate a Python 3.10+ virtual environment. For streams, use MSVC x64 with the Windows SDK or g++ 11 or newer. See the [Linux walkthrough](docs/linux-streams.md) for system packages.
+**Source installation.** Use this checkout or extract the [v1.4.1 source archive](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.4.1). Open the root directory and activate a Python 3.10+ virtual environment. For streams, use MSVC x64 with the Windows SDK or g++ 11 or newer. See the [Linux walkthrough](docs/linux-streams.md) for system packages.
 
 ```sh
 python -m pip install -e ".[cuda]"
@@ -262,7 +262,7 @@ For implementation details and a reproducible comparison, see [CUDA refinement](
 
 Automatic throughput and explicit `--throughput` use the same checkpoint format. To require that search and reject incompatible settings, specify `--throughput --warp-reduce` and a positive stream count. Use [the supported budgets and settings](docs/throughput.md#prepare-a-full-screen).
 
-[Set up CUDA](#1-set-up-cuda) with the v1.4.0 bundle or source installation. Put prepared ligand PDBQTs directly in `ligands/` and keep the receptor outside it. From the bundle or source root, try the included 1IEP receptor and a fresh output directory.
+[Set up CUDA](#1-set-up-cuda) with the v1.4.1 bundle or source installation. Put prepared ligand PDBQTs directly in `ligands/` and keep the receptor outside it. From the bundle or source root, try the included 1IEP receptor and a fresh output directory.
 
 ```sh
 shoal --throughput --backend cuda --device 0 --warp-reduce --receptor examples/1iep/receptor.pdbqt --config examples/1iep/box.txt --ligand-dir ligands --starts 512 --steps 60 --num-modes 1 --seed 42 --workers 1 --streams 8 --batch 64 --out-dir screen-1iep
@@ -282,7 +282,7 @@ On completion, open `screen-1iep/scores.csv` and follow each `pose_path` to the 
 
 If a cluster stores ligands on Lustre or another shared filesystem, opening thousands of small files can leave the GPU waiting. Use `--local-scratch DIR` to run a checkpointed CUDA screen on the compute node and send compressed results back to `--out-dir`. If the inputs and outputs are already on a fast local drive, ordinary screening avoids the extra copies.
 
-**Local scratch requires CUDA on Windows or Linux x86-64.** The v1.4.0 bundles include the updated native reader. When updating a source checkout, rebuild it with `python scripts/build_cuda_host.py`. First [tune the GPU](#maximize-gpu-throughput) on a local, representative ligand directory. Replace the example stream count and batch cap with the pilot's recommendation.
+**Local scratch requires CUDA on Windows or Linux x86-64.** The v1.4.1 bundles include the updated native reader. When updating a source checkout, rebuild it with `python scripts/build_cuda_host.py`. First [tune the GPU](#maximize-gpu-throughput) on a local, representative ligand directory. Replace the example stream count and batch cap with the pilot's recommendation.
 
 ```sh
 shoal --backend cuda --device 0 --throughput --warp-reduce \
@@ -351,7 +351,7 @@ For the checkpointed search, use the [throughput pilot](docs/stream-tuning.md#tu
 
 ## Experimental CUDA backend
 
-[Set up CUDA for the v1.4.0 bundle or source installation](#1-set-up-cuda) on Windows or Linux x86-64 with a CUDA 12.9-compatible NVIDIA driver. When moving a bundle, keep `cuda-runtime/` and `_internal/` with the executable.
+[Set up CUDA for the v1.4.1 bundle or source installation](#1-set-up-cuda) on Windows or Linux x86-64 with a CUDA 12.9-compatible NVIDIA driver. Keep the archive contents together. Run `install-cuda` on each destination system.
 
 Check the GPU, then run the prepared example:
 
@@ -434,7 +434,7 @@ Use the box and residue IDs appropriate for your receptor. Every output model in
 
 ## Build from source
 
-Use this checkout or download and extract the **Source code** archive from [Shoal v1.4.0](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.4.0). Open a terminal in the directory containing `pyproject.toml` and activate a Python 3.10+ virtual environment. Release builds use Python 3.12.
+Use this checkout or download and extract the **Source code** archive from [Shoal v1.4.1](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.4.1). Open a terminal in the directory containing `pyproject.toml` and activate a Python 3.10+ virtual environment. Release builds use Python 3.12.
 
 For CUDA streams or CUDA `--throughput`, follow [the source installation for CUDA](#1-set-up-cuda). For OpenCL on Windows or Linux, run the following.
 
@@ -446,19 +446,11 @@ python -m shoal --list-devices
 
 ### Package an executable
 
-Build bundles natively for each OS and architecture. On Windows and Linux x86-64, the build includes the stream helper and needs the [C++ compiler described above](#maximize-gpu-throughput). Add `--no-cuda-host` to the build command to package conventional execution only. Activate a Python virtual environment and run the following.
+Build natively on each target OS and architecture in a fresh CPython 3.12 virtual environment. The Windows and Linux x86-64 builds need the [C++ compiler described above](#maximize-gpu-throughput) for streaming. Add `--no-cuda-host` to build for conventional execution only. On macOS 14 or newer, use an interpreter native to your CPU and the official PyPI wheels.
 
 ```sh
-python -m pip install . "pyinstaller>=6.12,<7"
-python scripts/build_native.py --output-root dist --archive
-```
-
-On macOS, use a native Miniforge installation for your architecture to build with the Apple OpenCL bridge.
-
-```sh
-conda create -n shoal-build -c conda-forge python=3.12 pip "pyopencl>=2024.3" ocl_icd_wrapper_apple pyinstaller
-conda activate shoal-build
-python -m pip install --no-deps .
+python -m pip install --only-binary=:all: "numpy==2.6.0" "pyopencl==2026.1.5" "siphash24==1.9" "pyinstaller==6.22.3"
+python -m pip install .
 python scripts/build_native.py --output-root dist --archive
 ```
 
@@ -510,4 +502,4 @@ If you use Shoal in your research, please cite the [arXiv preprint](https://arxi
 
 Shoal is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`), with an [additional permission for CUDA linking](CUDA-EXCEPTION.txt) under section 7. The permission covers linking Shoal with the specified NVIDIA components. Those components remain subject to NVIDIAâ€™s terms and are installed separately.
 
-The [example inputs](examples/README.md#input-provenance) and the Apple OpenCL bridge retain their own licenses. Earlier releases, including v1.4.0, retain the license terms shipped with them.
+Each native archive includes [third-party notices](THIRD_PARTY_NOTICES.md), applicable license texts and a dependency inventory. Download the corresponding source archive and SHA-256 checksums from the [same release](https://github.com/QuantumAI4Bio/Shoal/releases/tag/v1.4.1). Earlier releases, including v1.4.0, retain the license terms shipped with them.

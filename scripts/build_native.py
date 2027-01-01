@@ -5,8 +5,8 @@ machine needs a compatible GPU driver. The bundle ships kernel sources for runti
 compilation. Windows and Linux users can install the optional CUDA runtime
 with the bundled executable.
 
-Build on each target OS and architecture. On macOS, build in a conda-forge
-environment with ocl_icd_wrapper_apple to bundle the Apple OpenCL bridge.
+Build on each target OS and architecture with the official PyPI wheels.
+On macOS, PyOpenCL links to the system OpenCL framework.
 """
 
 import argparse
@@ -17,10 +17,11 @@ import subprocess
 import sys
 import tempfile
 
+from bundle_licenses import EXCLUDE, prepare_bundle
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SYSTEMS = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}
-APPLE_BRIDGE = "libocl_icd_wrapper_apple.dylib"
 KERNELS = ("docking.cl", "opencl_populations.cl", "opencl_survivors.cl",
            "cuda_vectors.cuh", "survivors.cuh", "stream_refine.cuh", "tiled_refine.cuh",
            "receptor_bonds.cuh", "receptor_tiles.cuh")
@@ -49,10 +50,6 @@ def main():
     target.mkdir(parents=True, exist_ok=True)
     entry = ROOT / "scripts" / "shoal_launcher.py"
     wheel_data, wheel_libraries = collect_delvewheel_libs_directory("pyopencl")
-    apple_bridge = Path(sys.prefix) / "lib" / APPLE_BRIDGE
-    if system == "macos" and not apple_bridge.is_file():
-        parser.error("Build in a conda-forge environment with ocl_icd_wrapper_apple installed.")
-
     # Bundle the matching host ABI for stream scheduling, without shipping CUDA.
     host = None
     if system in ("windows", "linux") and architecture == "x86_64" and not args.no_cuda_host:
@@ -65,8 +62,10 @@ def main():
         options = [
             "--onedir", "--noconfirm", "--name", "shoal", "--paths", str(ROOT),
             "--distpath", str(target), "--workpath", str(Path(build) / "work"),
-            "--specpath", build, "--collect-all", "pyopencl", "--exclude-module", "cuda",
+            "--specpath", build, "--collect-all", "pyopencl",
         ]
+        for module in EXCLUDE:
+            options.extend(("--exclude-module", module))
         for kernel in KERNELS:
             options.extend(("--add-data", f"{ROOT / 'shoal' / kernel}:shoal"))
         if host is not None:
@@ -79,8 +78,6 @@ def main():
         if system == "linux":
             # The optional CUDA packages load ctypes.util from the external runtime.
             options.extend(("--hidden-import", "ctypes.util"))
-        if system == "macos":
-            options.extend(("--add-binary", f"{apple_bridge}:."))
         run([*options, str(entry)])
 
     bundle = target / "shoal"
@@ -100,13 +97,16 @@ def main():
         shutil.copyfile(ROOT / "docs" / guide, bundle / "docs" / guide)
     shutil.copytree(ROOT / "examples", bundle / "examples",
                     ignore=shutil.ignore_patterns("__pycache__", "*_docked.pdbqt", "*_out.pdbqt"))
-    if system == "macos":
-        shutil.copyfile(ROOT / "licenses" / "ocl_icd_wrapper_apple.txt",
-                        bundle / "LICENSE-Apple-OpenCL-bridge.txt")
+    if system == "linux":
+        # Use the host C++ ABI just as the native helper built from source does.
+        # Only remove copies from this run's new, disposable staging directory.
+        for soname in ("libgcc_s.so.1", "libstdc++.so.6"):
+            (bundle / "_internal" / soname).unlink(missing_ok=True)
     # Check the actual frozen CLI against this checkout, even on GPU-free runners.
     sys.path.insert(0, str(ROOT))
     from shoal import __version__
     from shoal.engine import SCORING_FUNCTIONS
+    prepare_bundle(bundle, executable, __version__)
     help_text = subprocess.check_output([str(bundle / executable), "--help"], text=True)
     if "{" + ",".join(SCORING_FUNCTIONS) + "}" not in "".join(help_text.split()):
         raise RuntimeError("The frozen CLI is missing scoring choices")
