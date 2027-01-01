@@ -508,4 +508,6 @@ If you use Shoal in your research, please cite the [arXiv preprint](https://arxi
 
 ## License
 
-Shoal is licensed under the [GNU General Public License, version 2](LICENSE). The example fixtures and the Apple OpenCL bridge include separate third-party license notices.
+Shoal is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`), with an [additional permission for CUDA linking](CUDA-EXCEPTION.txt) under section 7. The permission covers linking Shoal with the specified NVIDIA components. Those components remain subject to NVIDIA’s terms and are installed separately.
+
+The [example inputs](examples/README.md#input-provenance) and the Apple OpenCL bridge retain their own licenses. Earlier releases, including v1.4.0, retain the license terms shipped with them.

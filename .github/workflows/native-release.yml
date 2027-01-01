@@ -10,6 +10,8 @@ on:
       - 'shoal/**'
       - 'tests/**'
       - 'scripts/build_native.py'
+      - 'LICENSE'
+      - 'CUDA-EXCEPTION.txt'
       - 'pyproject.toml'
       - '.github/workflows/native-release.yml'
 
@@ -103,4 +105,4 @@ jobs:
           sha256sum shoal-* > SHA256SUMS.txt
           gh release create "$RELEASE_TAG" shoal-* SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "Shoal $RELEASE_TAG" \
-            --notes "Native CLI bundles with prepared tutorials and the GPL-2.0 license. Windows and Linux x86-64 bundles support optional CUDA setup with install-cuda. All bundles support OpenCL with a compatible GPU driver. See the bundled README to get started."
+            --notes "Shoal is distributed under GPL-3.0-only with a CUDA linking exception. Each bundle includes LICENSE and CUDA-EXCEPTION.txt. Windows and Linux x86-64 bundles support optional CUDA setup with install-cuda. All bundles support OpenCL with a compatible GPU driver. See the bundled README to get started."
