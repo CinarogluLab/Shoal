@@ -7,8 +7,8 @@ name = "shoal"
 dynamic = ["version"]
 description = "GPU multistart docking for prepared PDBQT ligands"
 readme = "README.md"
-license = "GPL-2.0-only"
-license-files = ["LICENSE"]
+license = "GPL-3.0-only"
+license-files = ["LICENSE", "CUDA-EXCEPTION.txt"]
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.26", "pyopencl>=2024.3"]
 

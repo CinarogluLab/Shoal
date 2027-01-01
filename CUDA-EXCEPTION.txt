@@ -1,0 +1,24 @@
+Shoal CUDA linking exception
+Additional permission under GNU GPL version 3, section 7
+
+The copyright holders of Shoal grant you permission to link or combine
+Shoal, or a modified version of Shoal, with the unmodified NVIDIA CUDA
+driver, NVIDIA CUDA Python bindings (cuda-bindings), and NVIDIA CUDA
+Runtime Compilation libraries (NVRTC and its builtins), and to convey
+the resulting work. This permission applies only to the parts of Shoal
+for which those holders can grant permission.
+
+If you convey the resulting work, you must comply with the GNU GPL
+version 3 for Shoal, including providing its Corresponding Source and
+the code used to interface with the NVIDIA components. You need not
+provide source code for the NVIDIA components under the GNU GPL solely
+because they are linked or combined with Shoal.
+
+The NVIDIA components remain subject to their own licenses. This
+exception grants no right to redistribute those components or other
+third-party material beyond the rights granted by their respective
+copyright holders.
+
+If you modify Shoal, you may extend this exception to your contributions,
+but you are not required to do so. You may remove this exception as
+provided in section 7 of the GNU GPL version 3.

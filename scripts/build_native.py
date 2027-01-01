@@ -91,7 +91,7 @@ def main():
         if (bundle / "_internal" / "shoal" / kernel).read_bytes() != (ROOT / "shoal" / kernel).read_bytes():
             raise RuntimeError(f"Incorrect GPU kernel in native bundle: {kernel}")
     executable = "shoal.exe" if system == "windows" else "shoal"
-    for name in ("README.md", "LICENSE"):
+    for name in ("README.md", "LICENSE", "CUDA-EXCEPTION.txt"):
         shutil.copyfile(ROOT / name, bundle / name)
     # Keep the setup and tuning guides linked from the README available offline.
     (bundle / "docs").mkdir(exist_ok=True)
